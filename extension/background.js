@@ -24,7 +24,7 @@ const BRIDGE_PORTS = [39401, 39411, 39421]
  *  改这里并刷新扩展即可；想看 QQ浏览器 就把它加进来。 */
 const ALLOWED_BRANDS = ['Chrome', 'Edge', 'Unknown']
 
-const EXT_VERSION = '2.6.0'
+const EXT_VERSION = '2.7.0'
 const RECONNECT_MS = 2000          // 首次重连间隔
 const RECONNECT_MAX_MS = 30000     // 退避上限
 const RECONNECT_BACKOFF = 2        // 每次失败乘这个系数
@@ -492,6 +492,9 @@ const handlers = {
   'tabs.list': cmdTabsList,
   'tab.snapshot': cmdTabSnapshot,
   'tab.click': cmdTabClick,
+  'tab.findAndClick': cmdFindAndClick,
+
+  'tab.waitStable': cmdWaitStable,
   'tab.type': cmdTabType,
   'tab.key': cmdTabKey,
   'tab.scroll': cmdTabScroll,
@@ -986,6 +989,274 @@ async function evaluateInPage(tabId, expr) {
       via: 'cdp',
     }
   }
+}
+
+/* ── 意图级原语：按语义找元素并操作 ──────────────────────────────────
+ *
+ * 为什么需要：现在模型要「snapshot → 读几百行元素 → 挑 ref → click」，
+ * 一个动作一轮往返。对「点那个叫『提交订单』的按钮」这种意图，
+ * 完全可以让插件在本地闭环。
+ *
+ * 但这里有个必须守住的红线：**歧义时绝不猜**。
+ * 电商后台一屏能有五个「删除」，点错就是数据事故。
+ * 所以：唯一高置信 → 点；多个近似 → 返回候选让模型选；零个 → 返回最接近的。
+ */
+
+/** 把一段文本归一化，便于宽松匹配。 */
+function normText(s) {
+  return String(s || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+/**
+ * 计算查询与目标文本的匹配分（0~100）。
+ * 100 = 完全相同，80+ = 高置信，50~79 = 近似，<50 = 不相关。
+ */
+function matchScore(query, target) {
+  const q = normText(query)
+  const t = normText(target)
+  if (!q || !t) return 0
+  if (q === t) return 100
+  // 目标以查询开头/结尾（"提交" vs "提交订单"）
+  if (t.startsWith(q) || t.endsWith(q)) {
+    // 长度差太大时降分，避免 "提" 匹配到 "提交订单并支付"
+    const ratio = q.length / t.length
+    return Math.round(70 + 25 * ratio)
+  }
+  if (t.includes(q)) {
+    const ratio = q.length / t.length
+    return Math.round(55 + 25 * ratio)
+  }
+  // 查询包含目标（用户描述更啰嗦）
+  if (q.includes(t) && t.length >= 2) {
+    const ratio = t.length / q.length
+    return Math.round(50 + 25 * ratio)
+  }
+  return 0
+}
+
+/**
+ * 在页面里按语义找可点击元素。
+ *
+ * opts:
+ *   text      要点的文字（如 "提交订单"）
+ *   role      限定角色（button / link / checkbox ...），可选
+ *   selector  额外限定容器，可选
+ *   exact     是否要求完全匹配
+ *   limit     最多返回几个候选（默认 5）
+ *   threshold 低于此分不算候选（默认 50）
+ */
+function pageFindElements(opts) {
+  try {
+    const query = String((opts && opts.text) || '').trim()
+    if (!query) return { __error: 'bad_args', __message: 'text 必填' }
+
+    const wantRole = (opts && opts.role) ? String(opts.role).toLowerCase() : null
+    const scopeSel = (opts && opts.selector) || null
+    const exact = Boolean(opts && opts.exact)
+    const limit = Math.max(1, Math.min(20, (opts && opts.limit) || 5))
+    const threshold = Number(opts && opts.threshold) || 50
+
+    let root = document
+    if (scopeSel) {
+      const el = document.querySelector(scopeSel)
+      if (!el) return { __error: 'bad_args', __message: `选择器没匹配到：${scopeSel}` }
+      root = el
+    }
+
+    // 和快照用同一套候选选择器，保证「能找到的」和「快照能看到的」一致
+    const SEL = [
+      'a[href]', 'button', 'input', 'select', 'textarea', 'summary',
+      '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]',
+      '[role="tab"]', '[role="menuitem"]', '[role="option"]', '[role="combobox"]',
+      '[role="switch"]', '[role="searchbox"]', '[role="textbox"]',
+      '[onclick]', '[contenteditable=""]', '[contenteditable="true"]',
+      '[tabindex]:not([tabindex="-1"])'
+    ].join(',')
+
+    const roleOf = (el) => {
+      const explicit = el.getAttribute && el.getAttribute('role')
+      if (explicit) return explicit
+      const tag = el.tagName.toLowerCase()
+      if (tag === 'a') return 'link'
+      if (tag === 'button') return 'button'
+      if (tag === 'select') return 'combobox'
+      if (tag === 'textarea') return 'textbox'
+      if (tag === 'input') {
+        const ty = (el.type || 'text').toLowerCase()
+        if (ty === 'checkbox') return 'checkbox'
+        if (ty === 'radio') return 'radio'
+        if (ty === 'submit' || ty === 'button' || ty === 'reset' || ty === 'image') return 'button'
+        if (ty === 'search') return 'searchbox'
+        return 'textbox'
+      }
+      if (el.isContentEditable) return 'textbox'
+      return tag
+    }
+
+    const nameOf = (el) => {
+      const pick = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '')
+      let n = pick(el.getAttribute && el.getAttribute('aria-label'))
+      if (n) return n
+      const lb = el.getAttribute && el.getAttribute('aria-labelledby')
+      if (lb) {
+        const parts = lb.split(/\s+/).map((id) => {
+          const e2 = document.getElementById(id)
+          return e2 ? pick(e2.textContent) : ''
+        }).filter(Boolean)
+        if (parts.length) return pick(parts.join(' '))
+      }
+      n = pick(el.innerText || el.textContent)
+      if (n) return n.slice(0, 160)
+      n = pick(el.getAttribute && (el.getAttribute('placeholder') || el.getAttribute('title')))
+      if (n) return n
+      const tag = el.tagName.toLowerCase()
+      if (tag === 'input' || tag === 'textarea') {
+        n = pick(el.value)
+        if (n) return n.slice(0, 160)
+        n = pick(el.getAttribute('name') || el.getAttribute('id'))
+        if (n) return n.slice(0, 160)
+      }
+      return tag
+    }
+
+    const isVisible = (el) => {
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) return false
+      const cs = window.getComputedStyle(el)
+      if (!cs) return true
+      if (cs.visibility === 'hidden' || cs.display === 'none' || cs.opacity === '0') return false
+      return true
+    }
+
+    const hits = []
+    for (const el of root.querySelectorAll(SEL)) {
+      const role = roleOf(el)
+      if (wantRole && role !== wantRole) continue
+      if (!isVisible(el)) continue
+
+      const name = nameOf(el)
+      let score = matchScore(query, name)
+      // 完全匹配模式：只认 100 分
+      if (exact && score < 100) continue
+      if (score < threshold) continue
+
+      // 可见、可点击的元素加权（防止匹配到隐藏的同名元素）
+      const r = el.getBoundingClientRect()
+      if (r.top >= 0 && r.top < window.innerHeight) score += 3
+      // 按钮/链接比纯文本 div 更可能是目标
+      if (role === 'button' || role === 'link') score += 2
+
+      hits.push({ el, score, name, role })
+    }
+
+    hits.sort((a, b) => b.score - a.score)
+
+    // 给每个候选打 ref，方便后续直接 click
+    const prevEpoch = Number(window.__dshRefEpoch) || 0
+    const epoch = prevEpoch + 1
+    window.__dshRefEpoch = epoch
+    try { document.documentElement.setAttribute('data-dsh-epoch', String(epoch)) } catch { /* ignore */ }
+    for (const old of document.querySelectorAll('[data-dsh-ref]')) {
+      try { old.removeAttribute('data-dsh-ref') } catch { /* ignore */ }
+    }
+
+    const top = hits.slice(0, limit)
+    const out = top.map((h, i) => {
+      const ref = `e${epoch}-${i + 1}`
+      try { h.el.setAttribute('data-dsh-ref', `${epoch}-${i + 1}`) } catch { /* ignore */ }
+      const r = h.el.getBoundingClientRect()
+      return {
+        ref,
+        score: h.score,
+        role: h.role,
+        name: h.name.slice(0, 120),
+        // 周围文本：帮助模型区分「列表第 3 行的删除」和「顶部的删除」
+        context: (() => {
+          try {
+            const row = h.el.closest('tr, li, [role="row"], .row, .item')
+            const txt = row ? String(row.innerText || '').replace(/\s+/g, ' ').trim() : ''
+            return txt ? txt.slice(0, 100) : ''
+          } catch { return '' }
+        })(),
+        rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+      }
+    })
+
+    return {
+      ok: true,
+      query,
+      epoch,
+      candidateCount: hits.length,
+      returned: out.length,
+      // 判定是否唯一高置信
+      confident: hits.length === 1 || (hits.length > 0 && hits[0].score >= 85 && (hits[1] ? hits[0].score - hits[1].score >= 15 : true)),
+      candidates: out,
+    }
+  } catch (e) {
+    return { __error: 'inject_failed', __message: String((e && e.message) || e).slice(0, 300) }
+  }
+}
+
+/**
+ * 等页面稳定：连续 N 次采样 DOM 变更数不变即返回。
+ *
+ * 为什么不 sleep：SPA 里固定等 500ms 有时不够、有时白等。
+ * 为什么不等 load 事件：路由跳转根本不触发 load。
+ */
+function pageWaitStable(opts) {
+  const timeoutMs = Math.max(200, Math.min(30000, Number((opts && opts.timeoutMs) || 8000)))
+  const quietMs = Math.max(50, Math.min(2000, Number((opts && opts.quietMs) || 250)))
+  const start = Date.now()
+
+  return new Promise((resolve) => {
+    let lastCount = -1
+    let lastChange = Date.now()
+
+    const mo = new MutationObserver(() => { lastChange = Date.now() })
+    try {
+      mo.observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true, characterData: true,
+      })
+    } catch { /* ignore */ }
+
+    const tick = () => {
+      const now = Date.now()
+      const idle = now - lastChange
+
+      // 页面是否还在加载（readyState 未完成时多等一会）
+      const loading = document.readyState !== 'complete'
+
+      if (idle >= quietMs && !loading) {
+        mo.disconnect()
+        resolve({
+          ok: true,
+          stable: true,
+          waitedMs: now - start,
+          quietMs: idle,
+          readyState: document.readyState,
+        })
+        return
+      }
+      if (now - start >= timeoutMs) {
+        mo.disconnect()
+        resolve({
+          ok: true,
+          stable: false,
+          timedOut: true,
+          waitedMs: now - start,
+          quietMs: idle,
+          readyState: document.readyState,
+          hint: '页面仍在变化，可能还在加载或有持续动画。可加大 timeoutMs，或先 browser_snapshot 看看当前状态。',
+        })
+        return
+      }
+      setTimeout(tick, 60)
+    }
+    setTimeout(tick, 60)
+  })
 }
 
 /* ── 注入脚本（必须自包含，不能引用外部符号）────────────────────────── */
@@ -1735,6 +2006,102 @@ async function cmdTabSnapshot(params) {
     elements: r.elements,
     text: r.text,
   }
+}
+
+/**
+ * 按语义找元素并点击。
+ *
+ * 核心红线：**歧义时绝不猜**。
+ * 唯一高置信 → 直接点；多个近似 → 返回候选让模型选；零个 → 返回最接近的。
+ */
+async function cmdFindAndClick(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+
+  const found = await inject(tab.id, pageFindElements, {
+    text: params.text,
+    role: params.role || null,
+    selector: params.selector || null,
+    exact: params.exact === true,
+    limit: Math.min(20, Number(params.limit) || 5),
+    threshold: Number(params.threshold) || 50,
+  })
+
+  if (found && found.__error) {
+    throw bridgeError(found.__error, found.__message)
+  }
+  if (!found || !found.ok) {
+    throw bridgeError('inject_failed', '查找元素失败')
+  }
+
+  // ── 零候选 ──
+  if (found.candidateCount === 0) {
+    return {
+      ok: false,
+      error: 'not_found',
+      message: `页面上找不到「${found.query}」。`
+        + '可以换个措辞（用按钮上的实际文字）、加 role 限定，或先 browser_snapshot 看看有什么。',
+      query: found.query,
+    }
+  }
+
+  // ── 多个候选，且不够置信 → 交回给模型 ──
+  if (!found.confident) {
+    return {
+      ok: false,
+      error: 'ambiguous',
+      message: `「${found.query}」匹配到 ${found.candidateCount} 个候选，无法确定点哪个。`
+        + '请从 candidates 里选一个 ref，或加 role / selector 收窄范围。',
+      query: found.query,
+      epoch: found.epoch,
+      candidates: found.candidates,
+      // 明确告诉调用方：这里没有自动点击，页面状态没变
+      clicked: false,
+    }
+  }
+
+  // ── 唯一高置信 → 点 ──
+  const pick = found.candidates[0]
+  const clickRes = await inject(tab.id, pageClick, { ref: pick.ref, mode: 'dom' })
+
+  if (clickRes && clickRes.__error) {
+    throw bridgeError(clickRes.__error, clickRes.__message)
+  }
+
+  // 点击后如果要求等稳定，就地消化（不占一轮往返）
+  let stable = null
+  if (params.waitStable !== false) {
+    try {
+      stable = await inject(tab.id, pageWaitStable, {
+        timeoutMs: Number(params.stableTimeoutMs) || 6000,
+        quietMs: Number(params.quietMs) || 250,
+      })
+    } catch { /* 等稳定失败不影响点击结果 */ }
+  }
+
+  return {
+    ok: true,
+    clicked: true,
+    ref: pick.ref,
+    name: pick.name,
+    role: pick.role,
+    score: pick.score,
+    epoch: found.epoch,
+    stable: stable ? { stable: stable.stable, waitedMs: stable.waitedMs } : null,
+  }
+}
+
+/** 等页面稳定。 */
+async function cmdWaitStable(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+
+  const r = await inject(tab.id, pageWaitStable, {
+    timeoutMs: Number(params.timeoutMs) || 8000,
+    quietMs: Number(params.quietMs) || 250,
+  })
+  if (r && r.__error) throw bridgeError(r.__error, r.__message)
+  return { ok: true, tabId: tab.id, ...r }
 }
 
 async function cmdTabClick(params) {

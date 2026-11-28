@@ -1256,6 +1256,86 @@ const TOOL_SPECS = [
     },
   },
   {
+    name: 'browser_find_click',
+    description: `按语义找元素并点击 —— **省掉整个快照往返**。
+
+平时要「snapshot → 读几百行元素 → 挑 ref → click」两轮。这个工具接受
+"点那个叫『提交订单』的按钮"，一轮搞定。
+
+**歧义时绝不猜**（这是硬红线）：
+  · 唯一高置信匹配 → 直接点，并可选地等页面稳定
+  · 匹配到 2 个以上近似候选 → **不点击**，返回 candidates（含 ref 和周围文本）
+    让模型选一个。电商后台一屏能有五个「删除」，点错就是数据事故。
+  · 零匹配 → 返回 not_found，提示换措辞
+
+点击成功后默认就地等页面稳定（消化掉原本要多一轮的等待）。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id，来自 browser_tabs' },
+        text: { type: 'string', description: '要点的文字，如「提交订单」「登录」「下一步」。用按钮上的实际文字命中率最高' },
+        role: {
+          type: 'string',
+          description: '限定元素角色，收窄范围：button / link / checkbox / radio / tab / menuitem 等',
+        },
+        selector: { type: 'string', description: '限定在某个容器内查找，CSS 选择器，如 "#order-list"' },
+        exact: { type: 'boolean', description: '要求完全匹配（默认宽松：前缀/包含都算）' },
+        limit: { type: 'number', description: '最多返回几个候选，默认 5，上限 20' },
+        threshold: { type: 'number', description: '匹配分下限 0~100，默认 50。调高更严格' },
+        waitStable: { type: 'boolean', description: '点击后是否等页面稳定，默认 true' },
+        stableTimeoutMs: { type: 'number', description: '等稳定的超时，默认 6000ms' },
+        quietMs: { type: 'number', description: '判定稳定的静默时长，默认 250ms' },
+      },
+      required: ['tabId', 'text'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('tab.findAndClick', {
+        tabId: args.tabId,
+        text: String(args.text || ''),
+        role: args.role,
+        selector: args.selector,
+        exact: args.exact === true,
+        limit: clampInt(args.limit, 5, 1, 20),
+        threshold: clampInt(args.threshold, 50, 0, 100),
+        waitStable: args.waitStable !== false,
+        stableTimeoutMs: clampInt(args.stableTimeoutMs, 6000, 500, 30000),
+        quietMs: clampInt(args.quietMs, 250, 50, 2000),
+      }, { timeoutMs: 45000 })
+      if (r && r.ok) rememberSnapshot(r.tabId, null)
+      return r
+    },
+  },
+
+  {
+    name: 'browser_wait_stable',
+    description: `等页面稳定：连续一段时间 DOM 无变化即返回。
+
+为什么不 sleep：SPA 里固定等 500ms 有时不够、有时白等。
+为什么不等 load 事件：路由跳转根本不触发 load。
+
+返回 waitedMs（实际等了多久）和 stable（是否真的稳定了）。
+超时返回 timedOut: true，页面可能还在加载或有持续动画。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        timeoutMs: { type: 'number', description: '最长等待，默认 8000ms，上限 30000' },
+        quietMs: { type: 'number', description: '判定稳定的静默时长，默认 250ms' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('tab.waitStable', {
+        tabId: args.tabId,
+        timeoutMs: clampInt(args.timeoutMs, 8000, 200, 30000),
+        quietMs: clampInt(args.quietMs, 250, 50, 2000),
+      }, { timeoutMs: 40000 })
+    },
+  },
+
+  {
     name: 'browser_type',
     description: `往输入框 / textarea / contenteditable 里输入文本。用 ref 指定元素（来自 browser_snapshot）。clear=true 先清空；submit=true 输入后按回车（会尝试提交表单）并返回新快照。${WHEN}`,
     parameters: {

@@ -458,6 +458,8 @@ browser_navigate({ url: "...", browser: "qqbrowser" })  // 只动 QQ浏览器
 | `restricted_pdf` | 内置 PDF 阅读器 | 先下载原文件 |
 | `restricted_extension` | 扩展页面 | 换页面 |
 | `stale_ref` | ref 在当前页面找不到 | 重新 `browser_snapshot` |
+| `not_found` | 按语义找不到元素 | 换措辞（用按钮实际文字），或先 `browser_snapshot` |
+| `ambiguous` | 匹配到多个候选，未自动点击 | 从返回的 `candidates` 选一个 `ref`，或加 `role` / `selector` |
 | `stale_snapshot` | 快照超过 10 分钟或页面已变 | 重新 `browser_snapshot` |
 | `debugger_busy` | 调试器被 DevTools 或其他扩展占用 | 关掉 DevTools 再试 |
 | `debugger_failed` | CDP attach 失败 | 看 message；常见是标签已被回收 |

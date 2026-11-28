@@ -23,6 +23,9 @@ export const CMD = {
   TAB_INFO: 'tab.info',
   TAB_SNAPSHOT: 'tab.snapshot',
   TAB_CLICK: 'tab.click',
+  // 意图级原语：按语义找元素并点 / 等页面稳定
+  TAB_FIND_AND_CLICK: 'tab.findAndClick',
+  TAB_WAIT_STABLE: 'tab.waitStable',
   TAB_TYPE: 'tab.type',
   TAB_KEY: 'tab.key',
   TAB_SCROLL: 'tab.scroll',
@@ -88,6 +91,9 @@ export const ERR = {
 
   // ref / 快照
   STALE_REF: 'stale_ref',
+  // 语义查找的结果
+  NOT_FOUND: 'not_found',
+  AMBIGUOUS: 'ambiguous',
   STALE_SNAPSHOT: 'stale_snapshot',
 
   // 调试器
@@ -126,6 +132,8 @@ export const ERR_HINT = {
   [ERR.RESTRICTED_STORE]: '换页面，任何扩展都动不了',
   [ERR.RESTRICTED_PDF]: '先下载原文件',
   [ERR.RESTRICTED_EXTENSION]: '换页面',
+  [ERR.NOT_FOUND]: '换个措辞（用按钮上的实际文字），或先 browser_snapshot 看看有什么',
+  [ERR.AMBIGUOUS]: '从返回的 candidates 里选一个 ref，或加 role / selector 收窄',
   [ERR.STALE_REF]: '重新 browser_snapshot 取新 ref',
   [ERR.STALE_SNAPSHOT]: '重新 browser_snapshot',
   [ERR.DEBUGGER_BUSY]: '关掉 DevTools 或其他调试扩展再试',

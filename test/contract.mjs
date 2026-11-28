@@ -57,6 +57,8 @@ console.log('\n──── ② 扩展端 ↔ 契约 ────')
     ERR.EXT, ERR.NO_ATTACHMENTS, ERR.BAD_ARGS, ERR.STALE_SNAPSHOT,
     // 批量中断是 results 里的字段，不是 bridgeError 抛的
     ERR.NAVIGATION_INTERRUPTED,
+    // 语义查找的结果是返回值里的 error 字段，不是抛异常
+    ERR.NOT_FOUND, ERR.AMBIGUOUS,
   ])
   const declaredNotThrown = [...ALL_ERROR_CODES]
     .filter((c) => !bridgeOnly.has(c) && !thrown.has(c))
