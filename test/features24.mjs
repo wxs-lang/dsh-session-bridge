@@ -120,9 +120,10 @@ console.log('\n──── ⑧ 权限收敛 ────')
 {
   const mf = JSON.parse(readFileSync(join(ROOT, 'extension', 'manifest.json'), 'utf8'))
   ok(mf.permissions.length <= 10, '权限数 <= 10', String(mf.permissions.length))
+  // storage 现在被 sidePanel 用到，不算未使用
   const unused = ['history', 'bookmarks', 'cookies', 'downloads', 'topSites',
                   'sessions', 'favicon', 'notifications', 'offscreen',
-                  'webNavigation', 'storage']
+                  'webNavigation']
   const still = unused.filter((p) => mf.permissions.includes(p))
   ok(still.length === 0, '未使用权限已全部移除', still.join(',') || 'clean')
 }

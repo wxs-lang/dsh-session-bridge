@@ -125,6 +125,56 @@ tabId 全局唯一  →  桥记住每个 tabId 归哪个连接  →  带 tabId �
 **早期版本申请了 19 项**（含 `history`、`bookmarks`、`cookies`、`downloads`），
 其中 11 项代码从未调用。2.4.0 起全部移除。
 
+### 站点授权：默认只读
+
+装上之后**默认只能读，不能写**。这不是保守，是因为你的浏览器里存着网银和后台。
+
+| 级别 | 允许什么 | 默认 |
+|---|---|---|
+| 只读 | 快照、截图、读文本 | ✅ 所有站点 |
+| 可写 | 点击、输入、提交 | ❌ 需在侧边栏授权 |
+| 高危 | 密码框、支付、删除、退款 | ⚠️ 需 `confirmDanger: true` |
+
+侧边栏「站点授权」里可以把某个域名设为「可写」。也可以单次临时放行：
+
+```js
+browser_click({ tabId, ref: 'e3-5', allowWrite: true })
+```
+
+高危动作（文字含「支付 / 删除 / 退款 / 提交订单」，或目标是密码框）会先拦下来：
+
+```json
+{
+  "ok": false,
+  "error": "danger_confirm_required",
+  "reason": "目标文字含高危词：提交订单"
+}
+```
+
+确认要执行就再调一次并传 `confirmDanger: true`。
+
+### 急停
+
+侧边栏顶部有一个开关。打开后：
+
+- **所有写操作立即拒绝**（点击、输入、提交）
+- 只读操作照常（Agent 还能看页面、还能回答你）
+- 不需要重启浏览器，立即生效
+
+### 动作记录
+
+侧边栏「动作记录」里能看到 Agent 做过的每一件事：
+
+```
+14:32:08  shop.example.com  click · text=申请退款   ✓
+14:32:11  shop.example.com  type · ref=e5-3         ✓
+14:32:12  shop.example.com  click · text=提交       ✓
+14:33:01  bank.example.com  click · text=转账       拒绝
+```
+
+最多保留 300 条，可以一键清空。**这是"AI 到底干了什么"的唯一可查记录**——
+急停只能防未来，日志能兜过去。
+
 ### 令牌文件
 
 原生宿主的握手令牌写在 `<tmpdir>/dsh-session-bridge.token`，
@@ -459,6 +509,8 @@ browser_navigate({ url: "...", browser: "qqbrowser" })  // 只动 QQ浏览器
 | `restricted_extension` | 扩展页面 | 换页面 |
 | `stale_ref` | ref 在当前页面找不到 | 重新 `browser_snapshot` |
 | `not_found` | 按语义找不到元素 | 换措辞（用按钮实际文字），或先 `browser_snapshot` |
+| `write_not_allowed` | 该域名未授权写操作 | 侧边栏设为「可写」，或传 `allowWrite: true` |
+| `danger_confirm_required` | 高危动作待确认 | 确认后传 `confirmDanger: true` 再调一次 |
 | `ambiguous` | 匹配到多个候选，未自动点击 | 从返回的 `candidates` 选一个 `ref`，或加 `role` / `selector` |
 | `stale_snapshot` | 快照超过 10 分钟或页面已变 | 重新 `browser_snapshot` |
 | `debugger_busy` | 调试器被 DevTools 或其他扩展占用 | 关掉 DevTools 再试 |

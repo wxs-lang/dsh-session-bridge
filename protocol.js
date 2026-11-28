@@ -59,6 +59,13 @@ export const CMD = {
 
   // 调试
   DEBUG_INFO: 'debug.info',
+  // 控制台命令（sidePanel 用，不走桥）
+  GUARD_STATUS: 'guard.status',
+  GUARD_SET_TIER: 'guard.setTier',
+  GUARD_SET_KILL: 'guard.setKill',
+  GUARD_CLEAR_LOG: 'guard.clearLog',
+  GUARD_SET_BLOCKED: 'guard.setBlocked',
+  GUARD_SET_TRUST: 'guard.setTrust',
   DEBUG_UA: 'debug.ua',
   THEME_ICON: 'theme.icon',
   DEBUG_DETACH_ALL: 'debug.detachAll',
@@ -77,6 +84,10 @@ export const ERR = {
   DISCONNECTED: 'extension_disconnected',
   TIMEOUT: 'timeout',
   NATIVE_HOST_MISSING: 'native_host_missing',
+
+  // 授权
+  WRITE_NOT_ALLOWED: 'write_not_allowed',
+  DANGER_CONFIRM_REQUIRED: 'danger_confirm_required',
 
   // 参数
   BAD_ARGS: 'bad_args',
@@ -125,6 +136,8 @@ export const ERR_HINT = {
   [ERR.DISCONNECTED]: 'browser_status 看连接数；点扩展图标唤醒',
   [ERR.TIMEOUT]: '页面可能卡住；先 browser_snapshot 探状态',
   [ERR.NATIVE_HOST_MISSING]: '重跑 install 脚本装 native messaging 宿主',
+  [ERR.WRITE_NOT_ALLOWED]: '在侧边栏把该域名设为「可写」，或本次调用传 allowWrite: true',
+  [ERR.DANGER_CONFIRM_REQUIRED]: '确认要执行就再调一次并传 confirmDanger: true',
   [ERR.BAD_ARGS]: '看 message 里的具体字段',
   [ERR.NO_TAB_LEGACY]: '重新 browser_tabs 拿 id（扩展侧旧写法，与 tab_not_found 同义）',
   [ERR.NO_TAB]: '重新 browser_tabs 拿 id',

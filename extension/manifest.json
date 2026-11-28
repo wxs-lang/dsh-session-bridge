@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "大肥鱼 · DSH Session Bridge",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "让 DSH 在你已登录的浏览器里后台干活：点击、输入、截图、开关标签，全程不抢焦点。",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -11,6 +11,7 @@
     "nativeMessaging",
     "scripting",
     "sidePanel",
+    "storage",
     "tabGroups",
     "tabs"
   ],

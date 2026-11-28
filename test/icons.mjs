@@ -77,8 +77,9 @@ ok(idx.includes("bridge.request('theme.icon'"), 'browser_theme 转发到 theme.i
 // 列出「读取浏览历史、书签、Cookie、下载记录」，直接影响安装意愿。
 const WANT = ['alarms', 'contextMenus', 'debugger', 'nativeMessaging',
               'scripting', 'sidePanel', 'tabGroups', 'tabs']
+// storage 已不再"未使用"：sidePanel 控制台用它持久化站点授权和审计日志
 const UNUSED = ['bookmarks', 'cookies', 'downloads', 'favicon', 'history',
-                'notifications', 'offscreen', 'sessions', 'storage',
+                'notifications', 'offscreen', 'sessions',
                 'topSites', 'webNavigation']
 
 const missing = WANT.filter((p) => !mf.permissions.includes(p))
@@ -89,7 +90,7 @@ const stillThere = UNUSED.filter((p) => mf.permissions.includes(p))
 ok(stillThere.length === 0, '未使用的权限已移除',
    stillThere.length ? '仍在: ' + stillThere.join(',') : 'clean')
 
-ok(mf.permissions.length <= 10, '权限数量已收敛',
+ok(mf.permissions.length <= 12, '权限数量已收敛',
    String(mf.permissions.length) + ' 项（原 19 项）')
 ok(Array.isArray(mf.optional_permissions) && mf.optional_permissions.length > 0, '有 optional_permissions', (mf.optional_permissions || []).join(','))
 ok(mf.side_panel && mf.side_panel.default_path === 'sidepanel.html', 'side_panel 已声明')

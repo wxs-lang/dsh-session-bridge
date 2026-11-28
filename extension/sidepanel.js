@@ -1,136 +1,327 @@
 /**
- * sidepanel.js — 侧边栏状态面板
+ * sidepanel.js — 控制台逻辑
  *
- * 只读展示 + 两个动作（刷新状态、清理调试会话）。
- * 所有数据都问 background 要，不在这里直接调 tabs/tabGroups，
- * 避免两处逻辑分叉。
+ * 做三件事：
+ *   1. 实时显示连接状态（含"正在控制中"指示灯）
+ *   2. 站点授权管理（默认只读，写操作要显式授权）
+ *   3. 审计日志（AI 到底干了什么）
+ *
+ * 所有数据通过 chrome.runtime.sendMessage 问 background 要，
+ * 不直接碰 storage —— 保证和实际操作用的是同一份内存状态。
  */
-
-const PORTS = [39401, 39411, 39421]
 
 const $ = (id) => document.getElementById(id)
 
-function setDot(id, state) {
-  const el = $(id)
-  if (!el) return
-  el.className = 'dot' + (state ? ' ' + state : '')
-}
-
-/** 问 background 要一份完整状态 */
-function askBackground(type) {
+/** 发命令给 background。 */
+function send(cmd, params) {
   return new Promise((resolve) => {
-    let done = false
-    const timer = setTimeout(() => {
-      if (!done) { done = true; resolve(null) }
-    }, 3000)
     try {
-      chrome.runtime.sendMessage({ type }, (reply) => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        resolve(chrome.runtime.lastError ? null : reply)
+      chrome.runtime.sendMessage({ type: 'dsh-bridge-cmd', cmd, params }, (r) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: String(chrome.runtime.lastError.message) })
+          return
+        }
+        resolve(r || { ok: false, error: 'no_response' })
       })
-    } catch {
-      done = true
-      clearTimeout(timer)
-      resolve(null)
+    } catch (e) {
+      resolve({ ok: false, error: String((e && e.message) || e) })
     }
   })
 }
 
-/** 直接问桥的 HTTP 状态（更权威：能看出 DSH 那边活着没有） */
-async function fetchBridge(port) {
-  try {
-    const ctl = new AbortController()
-    const t = setTimeout(() => ctl.abort(), 1500)
-    const r = await fetch(`http://127.0.0.1:${port}/`, { signal: ctl.signal })
-    clearTimeout(t)
-    return await r.json()
-  } catch {
-    return null
+/* ── 状态灯 ── */
+
+function setLamp(connected, killed) {
+  const lamp = $('lamp')
+  lamp.classList.toggle('on', killed)
+  const state = $('state')
+  if (killed) {
+    state.textContent = '急停中'
+    state.style.color = 'var(--bad)'
+  } else if (connected) {
+    state.textContent = '待命'
+    state.style.color = ''
+  } else {
+    state.textContent = '未连接'
+    state.style.color = 'var(--dim)'
   }
 }
 
-/** 汇总一次 */
-async function refresh() {
-  // 1) 本扩展状态
-  const st = await askBackground('dsh-bridge-state')
-  const version = (st && st.version) || '?'
-  $('v-version').textContent = version
-  setDot('d-version', version === '?' ? 'bad' : 'ok')
+/* ── 连接状态 ── */
 
-  // 2) 哪个端口通了（优先显示 DSH 宿主的 39401）
-  let live = null
-  for (const p of PORTS) {
-    const s = await fetchBridge(p)
-    if (s && s.listening) { live = { port: p, status: s }; break }
-  }
-  if (live) {
-    $('v-ws').textContent = `ws://127.0.0.1:${live.port}`
-    setDot('d-ws', 'ok')
-    const ext = live.status.extensions || 0
-    $('v-bridge').textContent = ext > 0 ? `已连上（${ext} 个扩展）` : '桥在跑，扩展未连'
-    setDot('d-bridge', ext > 0 ? 'ok' : 'bad')
+async function refreshStatus() {
+  const r = await send('debug.info')
+  const bridge = $('v-bridge'), dot = $('d-bridge')
+
+  if (r && r.ok) {
+    dot.className = 'dot ok'
+    bridge.textContent = '已连接'
+    $('v-debug').textContent = String(r.attachedCount || 0)
   } else {
-    $('v-ws').textContent = '三个端口都不通'
-    setDot('d-ws', 'bad')
-    $('v-bridge').textContent = 'DSH 没在跑？'
-    setDot('d-bridge', 'bad')
+    dot.className = 'dot bad'
+    bridge.textContent = (r && (r.error || r.message)) || '未连接'
   }
 
-  // 3) 标签页 / 分组 / 调试
+  $('v-version').textContent = chrome.runtime.getManifest().version
+  $('d-version').className = 'dot ok'
+
+  // 标签页数
   try {
     const tabs = await chrome.tabs.query({})
     $('v-tabs').textContent = String(tabs.length)
-  } catch { $('v-tabs').textContent = '—' }
+  } catch {
+    $('v-tabs').textContent = '—'
+  }
 
-  try {
-    const groups = await chrome.tabGroups.query({})
-    const mine = groups.filter((g) => g.title === '大肥鱼')
-    $('v-groups').textContent = mine.length
-      ? `${groups.length} 个（其中 大肥鱼 占 ${mine.length} 个，当前${mine[0].collapsed ? '折叠' : '展开'}）`
-      : String(groups.length)
-  } catch { $('v-groups').textContent = '—' }
-
-  try {
-    const targets = await chrome.debugger.getTargets()
-    const attached = targets.filter((t) => t.attached).length
-    $('v-debug').textContent = attached === 0 ? '无' : `${attached} 个（图标可能有角标）`
-  } catch { $('v-debug').textContent = '—' }
-
-  // 4) 主题
-  try {
-    const dark = window.matchMedia('(prefers-color-scheme: dark)').matches
-    $('v-theme').textContent = dark ? '夜间（纯黑鲸鱼）' : '白天（蓝鲸鱼）'
-    setDot('d-theme', 'ok')
-  } catch { setDot('d-theme', 'bad') }
+  return Boolean(r && r.ok)
 }
 
-document.getElementById('btn-refresh').addEventListener('click', refresh)
+/* ── 站点授权 ── */
 
-document.getElementById('btn-detach').addEventListener('click', async () => {
-  const btn = $('btn-detach')
-  btn.disabled = true
-  btn.textContent = '清理中…'
-  try {
-    const targets = await chrome.debugger.getTargets()
-    let n = 0
-    for (const t of targets) {
-      if (!t.attached) continue
-      try { await chrome.debugger.detach({ targetId: t.id }); n += 1 } catch { /* 别人的会话，忽略 */ }
-    }
-    btn.textContent = n > 0 ? `已清理 ${n} 个` : '没有需要清理的'
-  } catch {
-    btn.textContent = '清理失败'
+let guardState = { tiers: {}, blocked: {}, trustMode: true, killSwitch: false, log: [] }
+
+/** 信任模式开关。 */
+function renderTrust() {
+  const chk = $('chk-trust')
+  const hint = $('trust-hint')
+  if (!chk) return
+  chk.checked = guardState.trustMode !== false
+  if (hint) hint.style.display = chk.checked ? 'none' : 'block'
+}
+
+/** 黑名单列表。 */
+function renderBlocked() {
+  const box = $('block-list')
+  if (!box) return
+  const entries = Object.keys(guardState.blocked || {})
+
+  if (entries.length === 0) {
+    box.innerHTML = '<div class="empty">黑名单为空。</div>'
+    return
   }
-  setTimeout(async () => {
-    btn.disabled = false
-    btn.textContent = '清理调试会话'
-    await refresh()
-  }, 1200)
+
+  entries.sort()
+  box.innerHTML = ''
+  for (const domain of entries) {
+    const row = document.createElement('div')
+    row.className = 'site blocked'
+
+    const d = document.createElement('span')
+    d.className = 'd'
+    d.textContent = domain
+    d.title = domain
+
+    const badge = document.createElement('span')
+    badge.className = 'tier'
+    badge.textContent = '只读'
+    badge.style.borderColor = 'var(--bad)'
+    badge.style.color = 'var(--bad)'
+
+    const x = document.createElement('button')
+    x.className = 'x'
+    x.textContent = '×'
+    x.title = '移出黑名单'
+    x.onclick = async () => {
+      await send('guard.setBlocked', { domain, blocked: false })
+      await refreshGuard()
+    }
+
+    row.append(d, badge, x)
+    box.append(row)
+  }
+}
+
+function renderSites() {
+  const box = $('site-list')
+  const entries = Object.entries(guardState.tiers || {})
+
+  if (entries.length === 0) {
+    box.innerHTML = guardState.trustMode !== false
+      ? '<div class="empty">白名单为空（信任模式开着，不影响使用）。</div>'
+      : '<div class="empty">白名单为空 —— 所有写操作都会被拒绝。</div>'
+    return
+  }
+
+  entries.sort((a, b) => a[0].localeCompare(b[0]))
+  box.innerHTML = ''
+
+  for (const [domain, tier] of entries) {
+    const row = document.createElement('div')
+    row.className = 'site'
+
+    const d = document.createElement('span')
+    d.className = 'd'
+    d.textContent = domain
+    d.title = domain
+
+    const t = document.createElement('button')
+    t.className = 'tier' + (tier === 'write' ? ' write' : '')
+    t.textContent = tier === 'write' ? '可写' : '只读'
+    t.title = '点击切换只读 / 可写'
+    t.onclick = async () => {
+      const next = tier === 'write' ? 'read' : 'write'
+      await send('guard.setTier', { domain, tier: next })
+      await refreshGuard()
+    }
+
+    const x = document.createElement('button')
+    x.className = 'x'
+    x.textContent = '×'
+    x.title = '移除授权'
+    x.onclick = async () => {
+      await send('guard.setTier', { domain, tier: null })
+      await refreshGuard()
+    }
+
+    row.append(d, t, x)
+    box.append(row)
+  }
+}
+
+function renderLog() {
+  const box = $('log')
+  const log = (guardState.log || []).slice().reverse()
+
+  if (log.length === 0) {
+    box.innerHTML = '<div class="empty">还没有操作记录。</div>'
+    return
+  }
+
+  box.innerHTML = ''
+  for (const e of log) {
+    const row = document.createElement('div')
+    row.className = 'entry'
+
+    const d = new Date(e.t)
+    const hh = String(d.getHours()).padStart(2, '0')
+    const mm = String(d.getMinutes()).padStart(2, '0')
+    const ss = String(d.getSeconds()).padStart(2, '0')
+
+    const t = document.createElement('span')
+    t.className = 't'
+    t.textContent = `${hh}:${mm}:${ss}`
+
+    const dm = document.createElement('span')
+    dm.className = 'd'
+    dm.textContent = e.domain || '(全局)'
+    dm.title = e.domain || ''
+
+    const a = document.createElement('span')
+    a.className = 'a'
+    a.textContent = `${e.action}${e.detail ? ' · ' + e.detail : ''}`
+    a.title = a.textContent
+
+    const r = document.createElement('span')
+    r.className = 'r ' + (e.result || 'ok')
+    r.textContent = e.result === 'ok' ? '✓'
+      : e.result === 'denied' ? '拒绝'
+      : e.result === 'danger_blocked' ? '待确认'
+      : e.result
+
+    row.append(t, dm, a, r)
+    box.append(row)
+  }
+}
+
+function renderKill() {
+  const btn = $('btn-kill')
+  const hint = $('kill-hint')
+  const on = Boolean(guardState.killSwitch)
+
+  btn.classList.toggle('on', on)
+  btn.textContent = on ? '恢复写操作' : '暂停所有写操作'
+  hint.style.display = on ? 'block' : 'none'
+}
+
+async function refreshGuard() {
+  const r = await send('guard.status')
+  if (r && r.ok) {
+    guardState = {
+      tiers: r.tiers || {},
+      blocked: r.blocked || {},
+      trustMode: r.trustMode !== false,
+      killSwitch: r.killSwitch === true,
+      log: r.log || [],
+    }
+  }
+  renderTrust()
+  renderBlocked()
+  renderSites()
+  renderLog()
+  renderKill()
+  setLamp(true, guardState.killSwitch)
+}
+
+/* ── 事件绑定 ── */
+
+// 信任模式开关
+$('chk-trust').onchange = async (e) => {
+  await send('guard.setTrust', { on: e.target.checked })
+  await refreshGuard()
+}
+
+// 拉黑
+$('btn-block').onclick = async () => {
+  const input = $('in-block')
+  let d = String(input.value || '').trim().toLowerCase()
+  if (!d) return
+  d = d.replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '')
+  if (!d) return
+  await send('guard.setBlocked', { domain: d, blocked: true })
+  input.value = ''
+  await refreshGuard()
+}
+
+$('in-block').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('btn-block').click()
 })
 
-// 打开面板就刷一次；之后每 5 秒自动刷（面板开着时才跑）
-refresh()
-const timer = setInterval(refresh, 5000)
-window.addEventListener('unload', () => clearInterval(timer))
+$('btn-kill').onclick = async () => {
+  const next = !guardState.killSwitch
+  await send('guard.setKill', { on: next })
+  await refreshGuard()
+}
+
+$('btn-add').onclick = async () => {
+  const input = $('in-domain')
+  let d = String(input.value || '').trim().toLowerCase()
+  if (!d) return
+  // 容忍用户粘整条 URL
+  d = d.replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '')
+  if (!d) return
+  await send('guard.setTier', { domain: d, tier: 'write' })
+  input.value = ''
+  await refreshGuard()
+}
+
+$('in-domain').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('btn-add').click()
+})
+
+$('btn-refresh').onclick = async () => {
+  await refreshStatus()
+  await refreshGuard()
+}
+
+$('btn-clear').onclick = async () => {
+  await send('guard.clearLog')
+  await refreshGuard()
+}
+
+$('btn-detach').onclick = async () => {
+  await send('debug.detachAll')
+  await refreshStatus()
+}
+
+/* ── 启动 ── */
+
+async function boot() {
+  const connected = await refreshStatus()
+  await refreshGuard()
+  setLamp(connected, guardState.killSwitch)
+
+  // 每 3 秒刷新一次连接状态（授权和日志只在操作时变，不轮询）
+  setInterval(refreshStatus, 3000)
+}
+
+boot()

@@ -59,6 +59,8 @@ console.log('\n──── ② 扩展端 ↔ 契约 ────')
     ERR.NAVIGATION_INTERRUPTED,
     // 语义查找的结果是返回值里的 error 字段，不是抛异常
     ERR.NOT_FOUND, ERR.AMBIGUOUS,
+    // 授权守卫是直接返回，不走 bridgeError
+    ERR.WRITE_NOT_ALLOWED, ERR.DANGER_CONFIRM_REQUIRED,
   ])
   const declaredNotThrown = [...ALL_ERROR_CODES]
     .filter((c) => !bridgeOnly.has(c) && !thrown.has(c))

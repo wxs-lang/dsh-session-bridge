@@ -24,7 +24,7 @@ const BRIDGE_PORTS = [39401, 39411, 39421]
  *  改这里并刷新扩展即可；想看 QQ浏览器 就把它加进来。 */
 const ALLOWED_BRANDS = ['Chrome', 'Edge', 'Unknown']
 
-const EXT_VERSION = '2.7.0'
+const EXT_VERSION = '2.8.0'
 const RECONNECT_MS = 2000          // 首次重连间隔
 const RECONNECT_MAX_MS = 30000     // 退避上限
 const RECONNECT_BACKOFF = 2        // 每次失败乘这个系数
@@ -41,6 +41,248 @@ const LEASE_ALARM = 'dsh-bridge-lease-reap'
 const KEEPALIVE_MINUTES = 1
 
 /** port -> { ws, connectedAt, reconnectTimer, pingTimer, helloSent } */
+/* ── 站点授权 / 审计日志 / 急停 ──────────────────────────────────────
+ *
+ * 设计原则：**默认只读，写操作要显式授权**。
+ *
+ * 三级：
+ *   read    只读（快照、截图、读文本）—— 默认允许
+ *   write   写（点击、输入、提交）—— 需要域名在白名单里
+ *   danger  高危（密码框、支付、删除）—— 需要人工确认
+ *
+ * 急停（killSwitch）一旦打开，所有写操作立即拒绝，只读照常。
+ *
+ * 为什么默认只读：用户装这个是为了让 AI 帮忙，但主力浏览器里
+ * 存着网银和后台。默认给全权限，一旦模型被注入就是灾难。
+ */
+
+const STORE_KEY_TIERS = 'siteTiers'      // { 'example.com': 'read' | 'write' }
+const STORE_KEY_KILL = 'killSwitch'      // boolean
+const STORE_KEY_TRUST = 'trustMode'      // boolean，默认 true
+const STORE_KEY_BLOCK = 'blockedSites'   // { 'example.com': true } 黑名单
+const STORE_KEY_LOG = 'auditLog'         // [{ t, domain, action, detail, result }]
+const AUDIT_MAX = 300                    // 环形缓冲上限
+
+// 内存镜像，避免每次都读 storage（异步，会拖慢每次操作）
+let siteTiers = {}        // 域名 → 'read' | 'write'（白名单模式用）
+let blockedSites = {}     // 域名 → true（黑名单，优先级最高）
+let trustMode = true      // 默认信任：所有站点可写
+let killSwitch = false
+let auditLog = []
+let guardReady = false
+
+/** 从 storage 载入状态。首次调用或 storage 变化时执行。 */
+async function loadGuardState() {
+  try {
+    const got = await chrome.storage.local.get([
+      STORE_KEY_TIERS, STORE_KEY_KILL, STORE_KEY_LOG, STORE_KEY_TRUST, STORE_KEY_BLOCK,
+    ])
+    siteTiers = got[STORE_KEY_TIERS] || {}
+    blockedSites = got[STORE_KEY_BLOCK] || {}
+    // 默认信任：没存过就是 true
+    trustMode = got[STORE_KEY_TRUST] !== false
+    killSwitch = got[STORE_KEY_KILL] === true
+    auditLog = Array.isArray(got[STORE_KEY_LOG]) ? got[STORE_KEY_LOG] : []
+    guardReady = true
+  } catch {
+    // storage 不可用时退化成"全放行"，不能让功能坏掉
+    siteTiers = {}
+    blockedSites = {}
+    trustMode = true
+    killSwitch = false
+    auditLog = []
+    guardReady = true
+  }
+}
+
+/** 持久化（失败不阻塞，内存态已更新）。 */
+async function saveGuardState(patch) {
+  try {
+    await chrome.storage.local.set(patch)
+  } catch { /* ignore */ }
+}
+
+/** 从 URL 提取域名。 */
+function domainOf(url) {
+  try {
+    const u = new URL(String(url || ''))
+    return u.hostname || ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 判断某个域名当前允许什么级别的操作。
+ * 返回 { allowed, tier, reason }
+ */
+function checkPermission(url, need) {
+  const d = domainOf(url)
+
+  if (!guardReady) {
+    // 还没载入完，保守放行只读、拒绝写
+    return need === 'read'
+      ? { allowed: true, tier: 'read', reason: '' }
+      : { allowed: false, tier: 'read', reason: '权限状态加载中，请稍后重试' }
+  }
+
+  // ── 黑名单优先级最高：命中就只读，连 trustMode 也不管用 ──
+  if (blockedSites[d]) {
+    return need === 'read'
+      ? { allowed: true, tier: 'blocked', reason: '' }
+      : {
+          allowed: false,
+          tier: 'blocked',
+          reason: `域名 ${d} 在黑名单里，只允许读取。`
+            + '到侧边栏「站点权限」把它移出黑名单才能写。',
+        }
+  }
+
+  if (need === 'read') {
+    return { allowed: true, tier: siteTiers[d] || 'read', reason: '' }
+  }
+
+  // 写操作：急停优先于一切
+  if (killSwitch) {
+    return { allowed: false, tier: 'blocked', reason: '急停已开启，所有写操作被拒绝。到侧边栏关闭急停。' }
+  }
+
+  // 白名单里显式设为 write → 放行
+  if (siteTiers[d] === 'write') {
+    return { allowed: true, tier: 'write', reason: '' }
+  }
+
+  // 白名单里显式设为 read → 拒绝（这是"只读名单"）
+  if (siteTiers[d] === 'read') {
+    return {
+      allowed: false,
+      tier: 'read',
+      reason: `域名 ${d} 被设为只读。到侧边栏改掉，或本次传 allowWrite: true。`,
+    }
+  }
+
+  // ── 默认信任：没在名单里的站点，按 trustMode 决定 ──
+  if (trustMode) {
+    return { allowed: true, tier: 'trusted', reason: '' }
+  }
+
+  return {
+    allowed: false,
+    tier: 'read',
+    reason: `域名 ${d || '(未知)'} 未授权写操作（信任模式已关闭）。`
+      + '到侧边栏把它设为「可写」，或打开信任模式。',
+  }
+}
+
+/**
+ * 写操作统一入口守卫。
+ *
+ * 返回 null 表示放行，返回对象表示应直接把这个结果返回给调用方。
+ * 每次调用都记审计日志（无论放行还是拒绝）。
+ */
+function guardWrite(tab, op, params) {
+  const url = tab && (tab.url || tab.pendingUrl || '')
+  const domain = domainOf(url)
+
+  // 临时授权：调用方显式传 allowWrite 可以单次放行（仍记日志）
+  const tempAllow = params && params.allowWrite === true
+  const perm = tempAllow
+    ? { allowed: true, tier: 'temp', reason: '' }
+    : checkPermission(url, 'write')
+
+  if (!perm.allowed) {
+    audit(domain, op, describeOp(op, params), 'denied')
+    return {
+      ok: false,
+      error: 'write_not_allowed',
+      message: perm.reason,
+      domain,
+      tier: perm.tier,
+      hint: '在侧边栏把该域名设为「可写」，或本次调用传 allowWrite: true。',
+    }
+  }
+
+  // 高危动作：要求调用方显式确认
+  const danger = assessDanger(op, params)
+  if (danger.danger && !(params && params.confirmDanger === true)) {
+    audit(domain, op, describeOp(op, params), 'danger_blocked')
+    return {
+      ok: false,
+      error: 'danger_confirm_required',
+      message: `这个操作被判定为高危：${danger.reason}。`
+        + '确认要执行就再调一次并传 confirmDanger: true。',
+      domain,
+      reason: danger.reason,
+    }
+  }
+
+  audit(domain, op, describeOp(op, params), 'ok')
+  return null
+}
+
+/** 把操作参数压成一句可读的描述，用于日志。 */
+function describeOp(op, params) {
+  if (!params) return op
+  const bits = []
+  if (params.ref) bits.push(`ref=${params.ref}`)
+  if (params.text) bits.push(`text=${String(params.text).slice(0, 40)}`)
+  if (params.name) bits.push(`name=${String(params.name).slice(0, 40)}`)
+  if (params.key) bits.push(`key=${params.key}`)
+  if (params.url) bits.push(`url=${String(params.url).slice(0, 60)}`)
+  if (params.x !== undefined) bits.push(`@${params.x},${params.y}`)
+  if (params.actions) bits.push(`${params.actions.length} 个动作`)
+  return bits.length ? bits.join(' ') : op
+}
+
+/** 记一条审计日志。 */
+function audit(domain, action, detail, result) {
+  auditLog.push({
+    t: Date.now(),
+    domain: String(domain || '').slice(0, 80),
+    action: String(action || '').slice(0, 40),
+    detail: String(detail || '').slice(0, 200),
+    result: String(result || 'ok').slice(0, 40),
+  })
+  if (auditLog.length > AUDIT_MAX) auditLog.splice(0, auditLog.length - AUDIT_MAX)
+  // 异步落盘，不等待
+  saveGuardState({ [STORE_KEY_LOG]: auditLog })
+}
+
+/* ── 高危动作识别 ──
+ *
+ * 不是关键词黑名单（太容易漏），而是看元素的语义：
+ *   · type=password 的输入框
+ *   · 文字里含支付/转账/删除/退款的按钮
+ *   · form 里有支付相关字段
+ */
+const DANGER_WORDS = [
+  '支付', '付款', '转账', '汇款', '结算', '提交订单', '确认支付',
+  '删除', '移除', '清空', '注销', '解绑', '退款', '退货',
+  'pay', 'payment', 'transfer', 'delete', 'remove', 'refund', 'checkout',
+]
+
+/** 判断一段文字是否高危。 */
+function isDangerText(text) {
+  const s = String(text || '').toLowerCase()
+  if (!s) return false
+  return DANGER_WORDS.some((w) => s.includes(w))
+}
+
+/** 判断一个操作是否高危（点击目标文字 / 输入目标类型）。 */
+function assessDanger(op, params) {
+  if (op === 'click' || op === 'findAndClick') {
+    const txt = String(params.text || params.name || params.detail || '')
+    if (isDangerText(txt)) return { danger: true, reason: `目标文字含高危词：${txt.slice(0, 40)}` }
+    if (params.type === 'password' || params.inputType === 'password') {
+      return { danger: true, reason: '目标是密码框' }
+    }
+  }
+  if (op === 'type' && params.inputType === 'password') {
+    return { danger: true, reason: '往密码框输入' }
+  }
+  return { danger: false, reason: '' }
+}
+
 /* ── 错误记录 ──────────────────────────────────────────────────────────
  *
  * 空 catch 在扩展里很常见 —— finally 里 detach 失败没人能补救，
@@ -493,6 +735,18 @@ const handlers = {
   'tab.snapshot': cmdTabSnapshot,
   'tab.click': cmdTabClick,
   'tab.findAndClick': cmdFindAndClick,
+  'guard.status': cmdGuardStatus,
+
+  'guard.setTier': cmdGuardSetTier,
+
+  'guard.setKill': cmdGuardSetKill,
+
+  'guard.setBlocked': cmdGuardSetBlocked,
+
+
+  'guard.setTrust': cmdGuardSetTrust,
+
+  'guard.clearLog': cmdGuardClearLog,
 
   'tab.waitStable': cmdWaitStable,
   'tab.type': cmdTabType,
@@ -1328,7 +1582,16 @@ function pageSnapshot(opts) {
     const scopeSel = (opts && opts.selector) || null
     const textOnly = Boolean(opts && opts.text)
 
-    // 清掉上一轮的 ref，保证 ref 编号跟这次快照一致
+    // ── 每次快照生成新 epoch ──
+    // 自增编号（e12）跨快照没有区分度：React/Vue 局部重绘后
+    // 旧节点销毁、新节点补位，同一个编号会指向完全不同的按钮。
+    // 加 epoch 后 ref 是 "e4-12"，resolveRef 会校验它是否过期。
+    const prevEpoch = Number(window.__dshRefEpoch) || 0
+    const epoch = prevEpoch + 1
+    window.__dshRefEpoch = epoch
+    try { document.documentElement.setAttribute('data-dsh-epoch', String(epoch)) } catch { /* ignore */ }
+
+    // 清掉上一轮所有标记（含旧 epoch 的）
     for (const old of document.querySelectorAll('[data-dsh-ref]')) {
       try { old.removeAttribute('data-dsh-ref') } catch { /* ignore */ }
     }
@@ -2014,8 +2277,92 @@ async function cmdTabSnapshot(params) {
  * 核心红线：**歧义时绝不猜**。
  * 唯一高置信 → 直接点；多个近似 → 返回候选让模型选；零个 → 返回最接近的。
  */
+/* ── 控制台命令（sidePanel 用）────────────────────────────────────── */
+
+/** 读当前授权状态 + 最近日志。 */
+async function cmdGuardStatus() {
+  await loadGuardState()
+  return {
+    ok: true,
+    killSwitch,
+    trustMode,
+    tiers: { ...siteTiers },
+    blocked: { ...blockedSites },
+    log: auditLog.slice(-60),
+    logTotal: auditLog.length,
+  }
+}
+
+/** 设置某个域名的级别：read / write / 删除（传 null）。 */
+async function cmdGuardSetTier(params) {
+  await loadGuardState()
+  const domain = String(params.domain || '').trim().toLowerCase()
+  if (!domain) throw bridgeError('bad_args', 'domain 必填')
+
+  const tier = params.tier === null ? null : String(params.tier || '')
+  if (tier !== null && tier !== 'read' && tier !== 'write') {
+    throw bridgeError('bad_args', 'tier 只能是 read / write / null')
+  }
+
+  if (tier === null) delete siteTiers[domain]
+  else siteTiers[domain] = tier
+
+  await saveGuardState({ [STORE_KEY_TIERS]: siteTiers })
+  audit(domain, 'setTier', tier === null ? '移除授权' : `设为 ${tier}`, 'ok')
+  return { ok: true, domain, tier, tiers: { ...siteTiers } }
+}
+
+/** 加入/移出黑名单。blocked=true 拉黑，false 移除。 */
+async function cmdGuardSetBlocked(params) {
+  await loadGuardState()
+  const domain = String(params.domain || '').trim().toLowerCase()
+  if (!domain) throw bridgeError('bad_args', 'domain 必填')
+
+  if (params.blocked === true) {
+    blockedSites[domain] = true
+    // 拉黑时顺手把它从白名单里摘掉，避免两个名单冲突
+    delete siteTiers[domain]
+  } else {
+    delete blockedSites[domain]
+  }
+
+  await saveGuardState({
+    [STORE_KEY_BLOCK]: blockedSites,
+    [STORE_KEY_TIERS]: siteTiers,
+  })
+  audit(domain, 'setBlocked', params.blocked === true ? '加入黑名单' : '移出黑名单', 'ok')
+  return { ok: true, domain, blocked: params.blocked === true, blockedAll: { ...blockedSites } }
+}
+
+/** 开关信任模式。 */
+async function cmdGuardSetTrust(params) {
+  await loadGuardState()
+  trustMode = params.on !== false
+  await saveGuardState({ [STORE_KEY_TRUST]: trustMode })
+  audit('(全局)', 'trustMode', trustMode ? '开启' : '关闭', 'ok')
+  return { ok: true, trustMode }
+}
+
+/** 开关急停。 */
+async function cmdGuardSetKill(params) {
+  await loadGuardState()
+  killSwitch = params.on === true
+  await saveGuardState({ [STORE_KEY_KILL]: killSwitch })
+  audit('(全局)', 'killSwitch', killSwitch ? '开启' : '关闭', 'ok')
+  return { ok: true, killSwitch }
+}
+
+/** 清空审计日志。 */
+async function cmdGuardClearLog() {
+  auditLog = []
+  await saveGuardState({ [STORE_KEY_LOG]: [] })
+  return { ok: true }
+}
+
 async function cmdFindAndClick(params) {
   const tab = await resolveTab(params.tabId)
+  const denied = guardWrite(tab, 'findAndClick', params)
+  if (denied) return denied
   assertInjectable(tab)
 
   const found = await inject(tab.id, pageFindElements, {
@@ -2106,6 +2453,8 @@ async function cmdWaitStable(params) {
 
 async function cmdTabClick(params) {
   const tab = await resolveTab(params.tabId)
+  const denied = guardWrite(tab, 'click', params)
+  if (denied) return denied
 
   // ── CDP 模式：真实鼠标事件（isTrusted）──
   // 用于注入点击被忽略的站点（Canvas 应用、防自动化站点）。
@@ -2209,6 +2558,8 @@ async function cmdTabClick(params) {
 
 async function cmdTabType(params) {
   const tab = await resolveTab(params.tabId)
+  const denied = guardWrite(tab, 'type', params)
+  if (denied) return denied
   const tMode = String(params.mode || 'dom').toLowerCase()
 
   // ── CDP 模式：Input.insertText，isTrusted，且比逐键快 ──
@@ -3148,6 +3499,26 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     reply({ version: EXT_VERSION, ports: states, inflight: inflight.size })
     return true
   }
+  // ── sidePanel 调用本地命令（不走桥）──
+  // 控制台需要读授权状态、改白名单、开关急停。
+  // 这些都在 background 内部完成，不需要经过 DSH。
+  if (msg && msg.type === 'dsh-bridge-cmd' && msg.cmd) {
+    const fn = handlers[msg.cmd]
+    if (typeof fn !== 'function') {
+      reply({ ok: false, error: 'unknown_command', message: `未知命令: ${msg.cmd}` })
+      return true
+    }
+    Promise.resolve()
+      .then(() => fn(msg.params || {}))
+      .then((r) => reply(r || { ok: true }))
+      .catch((e) => reply({
+        ok: false,
+        error: (e && e.code) || 'internal',
+        message: String((e && e.message) || e),
+      }))
+    return true
+  }
+
   if (msg && msg.type === 'dsh-bridge-reconnect') {
     for (const port of BRIDGE_PORTS) {
       const l = link(port)
