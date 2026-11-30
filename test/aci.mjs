@@ -89,6 +89,24 @@ console.log('\n──── ④ 等稳定 ────')
   ok(seg.includes('pageWaitStable'), '★ 点击后就地等稳定（不占一轮往返）')
 }
 
+// ── ④b epoch 与 ref 编号隔离 ──
+console.log('\n──── ④b epoch 复用与编号隔离 ────')
+{
+  // pageFindElements 不能递增 epoch（否则之前的 ref 全失效）
+  const i = BG.indexOf('function pageFindElements')
+  const j = BG.indexOf('function pageWaitStable')
+  const seg = BG.slice(i, j)
+
+  ok(!/const epoch = prevEpoch \+ 1/.test(seg),
+     '★ pageFindElements 不递增 epoch')
+  ok(/let epoch = Number\(window\.__dshRefEpoch\) \|\| 0/.test(seg),
+     '★ pageFindElements 复用当前 epoch')
+
+  // 候选编号要从 1001 起，避开快照的 1..400
+  ok(/1001 \+ i/.test(seg) || /seq = 1001/.test(seg),
+     '★ 候选编号从 1001 起（避开快照区间）')
+}
+
 // ── ⑤ 命令注册 ──
 console.log('\n──── ⑤ 命令 ────')
 {

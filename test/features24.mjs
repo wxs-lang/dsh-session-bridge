@@ -119,9 +119,9 @@ console.log('\n──── ⑦ 跨平台安装 ────')
 console.log('\n──── ⑧ 权限收敛 ────')
 {
   const mf = JSON.parse(readFileSync(join(ROOT, 'extension', 'manifest.json'), 'utf8'))
-  ok(mf.permissions.length <= 10, '权限数 <= 10', String(mf.permissions.length))
+  ok(mf.permissions.length <= 12, '权限数 <= 12', String(mf.permissions.length))
   // storage 现在被 sidePanel 用到，不算未使用
-  const unused = ['history', 'bookmarks', 'cookies', 'downloads', 'topSites',
+  const unused = ['history', 'bookmarks', 'cookies', 'topSites',
                   'sessions', 'favicon', 'notifications', 'offscreen',
                   'webNavigation']
   const still = unused.filter((p) => mf.permissions.includes(p))

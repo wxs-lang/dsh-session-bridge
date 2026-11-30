@@ -31,7 +31,8 @@ export const CMD = {
   TAB_SCROLL: 'tab.scroll',
   TAB_NAVIGATE: 'tab.navigate',
   TAB_EVAL: 'tab.eval',
-  TAB_EVALUATE: 'tab.evaluate',   // 主世界 eval（不受 CSP 限制）
+
+  TAB_RESOLVE: 'tab.resolve',  TAB_EVALUATE: 'tab.evaluate',   // 主世界 eval（不受 CSP 限制）
   TAB_DRAG: 'tab.drag',
   TAB_MOUSE: 'tab.mouse',
   TAB_SCREENSHOT: 'tab.screenshot',
@@ -58,6 +59,22 @@ export const CMD = {
   LEASE_LIST: 'lease.list',
 
   // 调试
+  CDP_RAW: 'cdp.raw',
+  DOWNLOAD_AUTO: 'download.auto',
+  DOWNLOAD_BLOB: 'download.blob',
+  DOWNLOAD_SAVE: 'download.save',
+  DOWNLOAD_LIST: 'download.list',
+  DOWNLOAD_UI: 'download.ui',
+  TASK_START: 'task.start',
+  TASK_POLL: 'task.poll',
+  TASK_ABORT: 'task.abort',
+  SHEET_PROBE: 'sheet.probe',
+  SHEET_READ: 'sheet.read',
+  SCROLL_PROBE: 'scroll.probe',
+  TAB_WHEEL: 'tab.wheel',
+  TAB_SCROLL_UNTIL: 'tab.scrollUntil',
+  FRAME_LIST: 'frame.list',
+  TAB_CLICK_AT: 'tab.clickAt',
   DEBUG_INFO: 'debug.info',
   // 控制台命令（sidePanel 用，不走桥）
   GUARD_STATUS: 'guard.status',
@@ -80,6 +97,14 @@ export const CMD = {
  * 每个码都要在 README 的错误码表里有一行。测试会校验这个一致性。
  */
 export const ERR = {
+  NOT_ACTIONABLE: 'not_actionable',
+  TAB_AMBIGUOUS: 'tab_ambiguous',
+  PAGE_BUSY: 'page_busy',
+  CDP_UNSUPPORTED: 'cdp_unsupported',
+  DOWNLOADS_FAILED: 'downloads_failed',
+  PERMISSION_MISSING: 'permission_missing',
+  UNSUPPORTED: 'unsupported',
+  EVAL_TIMEOUT: 'eval_timeout',
   // 连接层
   DISCONNECTED: 'extension_disconnected',
   TIMEOUT: 'timeout',
@@ -133,6 +158,14 @@ export const ERR = {
  * README 的错误码表从这里生成，避免文档漂移。
  */
 export const ERR_HINT = {
+  [ERR.TAB_AMBIGUOUS]: '有多个标签可选。先 browser_tab_which 看候选，然后显式传 tabId',
+  [ERR.NOT_ACTIONABLE]: '元素不可点击（被遮挡/动画中/禁用）。传 strict:false 可强制尝试',
+  [ERR.PAGE_BUSY]: '页面负载过高（生图/渲染/大批量 DOM 更新），等它跑完再试；长活改用 browser_task_start 拆步',
+  [ERR.UNSUPPORTED]: '当前浏览器/版本不支持该 API。换 Chrome 120+ 或更新扩展',
+  [ERR.PERMISSION_MISSING]: '少了权限。去 chrome://extensions 重载扩展以应用新权限',
+  [ERR.DOWNLOADS_FAILED]: 'chrome.downloads 报错，看 message 里的具体原因',
+  [ERR.CDP_UNSUPPORTED]: '这个 CDP 方法在当前 target 上不可用（Browser domain 需要 browser target）',
+  [ERR.EVAL_TIMEOUT]: '脚本跑太久被中断。拆成小步：每次只做一件事，或分开多次调用',
   [ERR.DISCONNECTED]: 'browser_status 看连接数；点扩展图标唤醒',
   [ERR.TIMEOUT]: '页面可能卡住；先 browser_snapshot 探状态',
   [ERR.NATIVE_HOST_MISSING]: '重跑 install 脚本装 native messaging 宿主',

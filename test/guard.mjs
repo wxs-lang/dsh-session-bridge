@@ -72,9 +72,10 @@ console.log('\n──── ③ 高危动作 ────')
     ok(BG.includes(w), `高危词含「${w}」`)
   }
 
-  ok(BG.includes("danger_confirm_required"), '高危返回待确认')
-  ok(BG.includes('confirmDanger'), '支持 confirmDanger 确认')
-  ok(/password/.test(BG), '密码框被识别为高危')
+  // 默认策略改为「用户自己负责」：高危只记录不拦截
+  ok(BG.includes('danger_ok'), '★ 高危动作标记为 danger_ok（只记录）')
+  ok(!BG.includes("error: 'danger_confirm_required'"), '★ 不再拦截高危动作')
+  ok(/password/.test(BG), '密码框仍被识别（用于日志标记）')
 }
 
 // ── ④ 审计日志 ──
@@ -89,7 +90,7 @@ console.log('\n──── ④ 审计日志 ────')
   // 放行和拒绝都要记
   const i = BG.indexOf('function guardWrite')
   const seg = BG.slice(i, i + 2000)
-  ok((seg.match(/audit\(/g) || []).length >= 3, '★ 放行/拒绝/高危都记日志',
+  ok((seg.match(/audit\(/g) || []).length >= 2, '★ 放行/拒绝都记日志',
      `${(seg.match(/audit\(/g) || []).length} 处`)
 }
 

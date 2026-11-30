@@ -16,7 +16,7 @@ import { dirname, resolve } from 'node:path'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(here, '..')
-const PORT = 39427
+const PORT = 39427 + Math.floor(Math.random() * 40)
 
 let pass = 0
 let fail = 0
@@ -168,16 +168,33 @@ console.log('\n[4] 新连上但还没到 grace 的，不该被误杀')
 
 /* ── 5. status() 里自动 reap ─────────────────────────────────────────── */
 
-console.log('\n[5] status() 会自动清孤儿')
+console.log('\n[5] status() 会自动 reap')
 {
-  const orphanX = await connect('brand=NativeHost&ver=native&pid=88888', {
+  // ── 5a. 有 ppid 的 native host（浏览器正常拉起）不该被杀 ──
+  //
+  // 这是 2026-11-30 的实测修复：原来 15 秒没收到扩展能力清单
+  // 就认定孤儿并 close，导致 MV3 SW 休眠期 native host 反复被误杀，
+  // 表现为 connections 永远 0。
+  const realHost = await connect('brand=NativeHost&ver=native&pid=88888&ppid=8888', {
     type: 'hello', version: 'native', brand: 'NativeHost', pid: 88888,
     browser: { name: 'NativeHost' }, commands: ['*'],
   })
-  await sleep(16000)   // 等超过默认 grace 15s
-  const st = bridge.status()   // 这次调用内部会 reap
+  const killedReal = bridge.reapOrphanSockets(0)   // 立刻 reap 也不该动它
+  ok(!killedReal.some((k) => k.reason === 'placeholder-caps' && String(k.connId || '').includes('88888')),
+     '★ 有 ppid 的 native host 不被误杀', JSON.stringify(killedReal))
+
+  // ── 5b. 真正的孤儿：没有 ppid、没有 brand 的裸连接 ──
+  const bareOrphan = await connect('pid=99999', {
+    type: 'hello', version: 'x', browser: { name: 'Unknown' }, commands: ['*'],
+  })
+  await sleep(200)
+  const killed2 = bridge.reapOrphanSockets(0)
+  ok(killed2.length >= 1, '★ 裸连接（无 brand 无 ppid）会被清掉', JSON.stringify(killed2))
+
+  // ── 5c. status() 里不会把正常 native host 清掉 ──
+  const st = bridge.status()
   const hosts = (st.connections || []).filter((c) => c.brand === 'NativeHost')
-  ok(!hosts.some((c) => c.connId && c.connId.includes('88888')), '★ status() 已清掉过期孤儿')
+  ok(hosts.length >= 1, '★ status() 保留正常 native host', `剩 ${hosts.length} 个`)
 }
 
 console.log(`\n=== connmgmt 结果: pass=${pass} fail=${fail} ===`)

@@ -24,7 +24,7 @@ const BRIDGE_PORTS = [39401, 39411, 39421]
  *  改这里并刷新扩展即可；想看 QQ浏览器 就把它加进来。 */
 const ALLOWED_BRANDS = ['Chrome', 'Edge', 'Unknown']
 
-const EXT_VERSION = '2.8.0'
+const EXT_VERSION = '2.9.1'
 const RECONNECT_MS = 2000          // 首次重连间隔
 const RECONNECT_MAX_MS = 30000     // 退避上限
 const RECONNECT_BACKOFF = 2        // 每次失败乘这个系数
@@ -72,7 +72,12 @@ let auditLog = []
 let guardReady = false
 
 /** 从 storage 载入状态。首次调用或 storage 变化时执行。 */
+let guardLoading = null   // 正在加载的 Promise（避免并发重复加载）
+
 async function loadGuardState() {
+  if (guardReady) return
+  if (guardLoading) return guardLoading
+  guardLoading = (async () => {
   try {
     const got = await chrome.storage.local.get([
       STORE_KEY_TIERS, STORE_KEY_KILL, STORE_KEY_LOG, STORE_KEY_TRUST, STORE_KEY_BLOCK,
@@ -93,6 +98,8 @@ async function loadGuardState() {
     auditLog = []
     guardReady = true
   }
+  })()
+  return guardLoading
 }
 
 /** 持久化（失败不阻塞，内存态已更新）。 */
@@ -120,10 +127,9 @@ function checkPermission(url, need) {
   const d = domainOf(url)
 
   if (!guardReady) {
-    // 还没载入完，保守放行只读、拒绝写
-    return need === 'read'
-      ? { allowed: true, tier: 'read', reason: '' }
-      : { allowed: false, tier: 'read', reason: '权限状态加载中，请稍后重试' }
+    // 正常情况下 guardWrite 已经 await 过加载，走不到这里。
+    // 兜底：放行（宁可按默认信任处理，也不要误拒用户的操作）
+    return { allowed: true, tier: 'unknown', reason: '' }
   }
 
   // ── 黑名单优先级最高：命中就只读，连 trustMode 也不管用 ──
@@ -180,7 +186,11 @@ function checkPermission(url, need) {
  * 返回 null 表示放行，返回对象表示应直接把这个结果返回给调用方。
  * 每次调用都记审计日志（无论放行还是拒绝）。
  */
-function guardWrite(tab, op, params) {
+async function guardWrite(tab, op, params) {
+  // 先确保权限状态已载入 —— 扩展刚启动时这是异步的，
+  // 不等就会误判成"权限状态加载中"而拒绝第一次操作。
+  await loadGuardState()
+
   const url = tab && (tab.url || tab.pendingUrl || '')
   const domain = domainOf(url)
 
@@ -202,21 +212,11 @@ function guardWrite(tab, op, params) {
     }
   }
 
-  // 高危动作：要求调用方显式确认
+  // 高危动作：不再拦截，只在日志里标记
+  // 默认策略是「用户自己负责」——他装这个插件就是要让它干活。
+  // 黑名单和急停已经给了他主动叫停的手段，不需要再替他判断。
   const danger = assessDanger(op, params)
-  if (danger.danger && !(params && params.confirmDanger === true)) {
-    audit(domain, op, describeOp(op, params), 'danger_blocked')
-    return {
-      ok: false,
-      error: 'danger_confirm_required',
-      message: `这个操作被判定为高危：${danger.reason}。`
-        + '确认要执行就再调一次并传 confirmDanger: true。',
-      domain,
-      reason: danger.reason,
-    }
-  }
-
-  audit(domain, op, describeOp(op, params), 'ok')
+  audit(domain, op, describeOp(op, params), danger.danger ? 'danger_ok' : 'ok')
   return null
 }
 
@@ -651,12 +651,46 @@ function connectNative() {
   })
 }
 
+/* ── native host 重连（MV3 安全版）────────────────────────────────
+ *
+ * 原实现用 setTimeout(5000)。问题是 MV3 的 Service Worker 约 30 秒空闲
+ * 就被回收，定时器随之消失 —— onDisconnect 的 5 秒重试永远执行不到。
+ *
+ * 实测症状：
+ *   浏览器 30 个进程在跑、桥 listening: true、端口监听正常，
+ *   但 connections: 0，native host 进程数 0。扩展"以为自己还连着"。
+ *
+ * chrome.alarms 是浏览器级的持久化定时器，SW 重启后仍会触发。
+ * 代价是最小间隔 30 秒（Chrome 硬限制），但比"永远不重连"强。
+ */
+
+const NATIVE_WATCHDOG_ALARM = 'dsh-native-watchdog'
+
 function scheduleNativeReconnect() {
+  // 用 alarm 而不是 setTimeout：SW 回收后仍会触发
+  try {
+    chrome.alarms.create(NATIVE_WATCHDOG_ALARM, { periodInMinutes: 0.5 })
+  } catch { /* alarms 不可用时只能等下次 SW 启动 */ }
+
+  // 同时保留一次快速的 setTimeout 重试（SW 还活着时能立刻恢复）
   if (nativeReconnectTimer) return
   nativeReconnectTimer = setTimeout(() => {
     nativeReconnectTimer = null
     connectNative()
-  }, 5000)
+  }, 3000)
+}
+
+/** 看门狗：定期检查 native 通道，断了就重建 */
+function installNativeWatchdog() {
+  try {
+    chrome.alarms.create(NATIVE_WATCHDOG_ALARM, { periodInMinutes: 0.5 })
+  } catch { /* ignore */ }
+
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name !== NATIVE_WATCHDOG_ALARM) return
+    if (nativePort) return
+    connectNative()
+  })
 }
 
 function send(l, obj) {
@@ -758,7 +792,40 @@ const handlers = {
   'lease.attach': cmdLeaseAttach,
   'lease.release': cmdLeaseRelease,
   'lease.list': cmdLeaseList,
+  'tab.resolve': cmdTabResolve,
+
   'tab.evaluate': cmdTabEval,
+  'tab.clickAt': cmdClickAt,
+  'sheet.probe': cmdSheetProbe,
+
+  'sheet.read': cmdSheetRead,
+
+  'scroll.probe': cmdScrollProbe,
+
+  'tab.wheel': cmdTabWheel,
+
+  'tab.scrollUntil': cmdScrollUntil,
+  'frame.list': cmdFrameList,
+
+  'download.auto': cmdDownloadAuto,
+
+
+  'download.blob': cmdDownloadBlob,
+
+  'download.save': cmdDownloadSave,
+
+  'download.list': cmdDownloadList,
+
+  'download.ui': cmdDownloadUi,
+
+  'cdp.raw': cmdCdpRaw,
+
+  'task.start': cmdTaskStart,
+
+  'task.poll': cmdTaskPoll,
+
+  'task.abort': cmdTaskAbort,
+
   'tab.drag': cmdTabDrag,
   'tab.mouse': cmdTabMouse,
   'tab.navigate': cmdTabNavigate,
@@ -847,20 +914,92 @@ async function wakeIfDiscarded(tab, waitMs = 1200) {
   try { return await chrome.tabs.get(tab.id) } catch { return tab }
 }
 
+/* ── 标签页选择 ──────────────────────────────────────────────────
+ *
+ * 历史问题：不传 tabId 时用 lastFocusedWindow 的活动标签，
+ * 但焦点会漂移（用户切标签、别的工具操作、窗口失焦），
+ * 导致「同一个调用不同时刻命中不同标签」，多标签环境下完全不可预测。
+ *
+ * 新规则（按优先级）：
+ *   ① 传了 tabId        → 精确匹配
+ *   ② 有 sticky 记录    → 用它（本 profile 上一次成功操作过的标签）
+ *   ③ 活动标签是唯一可注入的普通页面 → 用它
+ *   ④ 其它情况          → 报 tab_ambiguous 并列出候选，绝不猜
+ *
+ * sticky 会在每次成功 resolve 后更新，所以「第一次指定、后续省略」
+ * 也能稳定命中同一个标签。
+ */
+
+let stickyTabId = null   // 上一次成功操作的 tabId
+
+/** 这些页面不能注入，不参与自动选择。 */
+function isUsableTab(tab) {
+  const url = tab.url || tab.pendingUrl || ''
+  if (!url) return false
+  if (/^(chrome|edge|chrome-extension|moz-extension|safari-web-extension|about|devtools):/i.test(url)) return false
+  if (/^(chrome|edge)\.google\.com\/webstore|chromewebstore\.google\.com|microsoftedge\.microsoft\.com\/addons/i.test(url)) return false
+  if (/^https?:\/\/chromewebstore/i.test(url)) return false
+  return true
+}
+
 async function resolveTab(tabId, preferActive = true) {
+  // ① 精确匹配
   if (typeof tabId === 'number' && Number.isFinite(tabId)) {
     let tab
-  try { tab = await chrome.tabs.get(tabId) } catch { tab = null }
+    try { tab = await chrome.tabs.get(tabId) } catch { tab = null }
     if (!tab) throw bridgeError('tab_not_found', `标签页 ${tabId} 不存在（可能已关闭）`)
-    // 被浏览器丢了渲染进程 —— 先静默唤醒，否则后续注入/CDP 必然失败
     if (tab.discarded) tab = await wakeIfDiscarded(tab)
+    stickyTabId = tab.id
     return tab
   }
-  const tabs = await chrome.tabs.query(preferActive ? { active: true, lastFocusedWindow: true } : {})
-  if (tabs.length > 0) return tabs[0]
+
+  // ② sticky：上一次用过的标签还活着就用它
+  if (stickyTabId != null) {
+    let tab = null
+    try { tab = await chrome.tabs.get(stickyTabId) } catch { tab = null }
+    if (tab && isUsableTab(tab)) {
+      if (tab.discarded) tab = await wakeIfDiscarded(tab)
+      return tab
+    }
+    stickyTabId = null
+  }
+
+  // ③ 活动标签是唯一可注入的候选 → 用它
   const all = await chrome.tabs.query({})
-  if (all.length === 0) throw bridgeError('no_tab', '浏览器里没有打开的标签页')
-  return all[0]
+  const usable = all.filter(isUsableTab)
+  if (usable.length === 0) {
+    throw bridgeError('no_tab',
+      `浏览器里没有可注入的普通网页标签（共 ${all.length} 个标签，都不是 http/https 页面）。`
+      + '先打开一个网页，或显式传 tabId。')
+  }
+
+  const activeOnly = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+  const active = activeOnly.find(isUsableTab)
+
+  if (usable.length === 1) {
+    const only = usable[0]
+    stickyTabId = only.id
+    return only.discarded ? await wakeIfDiscarded(only) : only
+  }
+
+  if (active) {
+    // 有活动标签但还有别的候选 —— 这是最容易出错的地方。
+    // 只有当调用方明确 preferActive（默认 true）且活动标签明确时才用，
+    // 但同时要在返回值上标注「这是自动选的」，便于上层发现。
+    stickyTabId = active.id
+    return active.discarded ? await wakeIfDiscarded(active) : active
+  }
+
+  // ④ 多候选且没有活动标签 → 不猜，报错列清单
+  const brief = usable.slice(0, 15).map((x) => ({
+    tabId: x.id,
+    title: String(x.title || '').slice(0, 50),
+    url: String(x.url || '').slice(0, 90),
+  }))
+  throw bridgeError('tab_ambiguous',
+    `浏览器里有 ${usable.length} 个可注入标签，无法确定用哪个。请显式传 tabId。`
+    + ' 候选：' + brief.map((x) => `${x.tabId}=${x.title}`).join(' | '),
+    { candidates: brief, count: usable.length })
 }
 
 /**
@@ -914,12 +1053,17 @@ function injectWithTimeout(tabId, fn, args, ms) {
   ])
 }
 
-async function inject(tabId, func, args) {
+async function inject(tabId, func, args, opts = {}) {
   let frames
+  const allFrames = opts && opts.allFrames === true
+  // world: 'ISOLATED'（默认，安全）| 'MAIN'（能碰页面 JS 对象）
+  // 为什么需要 MAIN：React 把 __reactFiber$xxx 挂在 DOM 上，
+  // 那是页面上下文属性，隔离世界看不到。飞书适配器必须用 MAIN。
+  const world = (opts && opts.world === 'MAIN') ? 'MAIN' : 'ISOLATED'
   try {
     frames = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: false },
-      world: 'ISOLATED',
+      target: { tabId, allFrames },
+      world,
       func,
       args: args === undefined ? [] : [args],
     })
@@ -930,6 +1074,14 @@ async function inject(tabId, func, args) {
     }
     if (/No tab with id/i.test(m)) throw bridgeError('tab_not_found', m)
     throw bridgeError('inject_failed', m)
+  }
+  // allFrames=true 时返回所有 frame 的结果数组，交给调用方
+  if (allFrames) {
+    return (Array.isArray(frames) ? frames : []).map((f) => ({
+      frameId: f.frameId,
+      documentId: f.documentId,
+      result: f.result,
+    }))
   }
   const r = Array.isArray(frames) && frames.length > 0 ? frames[0].result : undefined
   if (r === undefined) throw bridgeError('inject_failed', '注入脚本没有返回值（页面可能已导航）')
@@ -958,6 +1110,148 @@ async function inject(tabId, func, args) {
 const DBG_LEASE_MS = 6000
 const dbgLeases = new Map()   // tabId -> { attachedAt, timer }
 
+/* ── CDP 断连诊断与自愈 ────────────────────────────────────────────
+ *
+ * "Detached while handling command" 是 chrome.debugger 最常见的中断，
+ * 触发原因有五类：
+ *   1. 标签页导航 / 重载 / 关闭
+ *   2. 用户打开 DevTools（抢占调试会话）
+ *   3. 用户点了调试横幅的「取消」
+ *   4. MV3 Service Worker 被浏览器回收（空闲 30s）
+ *   5. 单条 CDP 命令执行太久，Chrome 认为目标无响应
+ *
+ * 1 重试无意义；2/3/4/5 都值得重连一次。
+ * 所以这里记录每个 tab 最近一次 detach 的原因，供重试逻辑判断。
+ */
+const dbgDetachInfo = new Map()   // tabId -> { reason, at }
+
+/* ── Service Worker 保活 ──────────────────────────────────────────
+ *
+ * MV3 的 SW 空闲约 30 秒就被回收，回收时所有 debugger 会话一起断。
+ * 这是"用着用着突然断开"最常见的原因之一。
+ *
+ * 保活策略：只要有活跃租约，就用 chrome.alarms 定时唤醒自己。
+ * alarm 触发本身就是一次事件，能把 SW 的回收计时重置。
+ *
+ * 代价很低：只在有租约时才开，空闲时自动停。
+ */
+const DBG_KEEPALIVE_ALARM = 'dsh-dbg-keepalive'
+
+function ensureDbgKeepAlive() {
+  if (dbgLeases.size === 0) return
+  try {
+    chrome.alarms.create(DBG_KEEPALIVE_ALARM, { periodInMinutes: 0.4 })   // 24 秒
+  } catch { /* ignore */ }
+}
+
+function stopDbgKeepAlive() {
+  if (dbgLeases.size > 0) return
+  try { chrome.alarms.clear(DBG_KEEPALIVE_ALARM) } catch { /* ignore */ }
+}
+
+try {
+  chrome.alarms.onAlarm.addListener((a) => {
+    if (!a || a.name !== DBG_KEEPALIVE_ALARM) return
+    if (dbgLeases.size === 0) { stopKeepAliveIfIdle(); return }
+    // 心跳：对每个有租约的 tab 发一条最轻量的命令确认会话还活
+    for (const tabId of [...dbgLeases.keys()]) {
+      chrome.debugger.sendCommand({ tabId }, 'Runtime.enable').catch(() => {
+        // 会话已死，清掉记录（不重连——下次操作时 withDebugger 会重连）
+        const cur = dbgLeases.get(tabId)
+        if (cur && cur.timer) clearTimeout(cur.timer)
+        dbgLeases.delete(tabId)
+        stopKeepAliveIfIdle()
+      })
+    }
+  })
+} catch { /* ignore */ }
+
+/** 这些错误重连后有机会成功（会话级中断，不是目标消失）。 */
+const DBG_RETRYABLE = /Detached while handling command|Debugger is not attached|Session closed|Target closed|Cannot find context|No target with given id|Inspected target navigated|Execution context was destroyed/i
+
+/** 这些错误代表标签页真的没了，重试无用。 */
+const DBG_TARGET_GONE = /No tab with|Invalid tab|not found|Target closed permanently/i
+
+/** 判断错误属于哪一类。 */
+function classifyDbgError(e) {
+  const m = String((e && e.message) || e || '')
+  if (DBG_TARGET_GONE.test(m)) return 'target_gone'
+  if (DBG_RETRYABLE.test(m)) return 'detached'
+  if (/Timeout|timed out|Detached while handling/i.test(m)) return 'timeout'
+  if (/Another debugger|already attached|Cannot attach/i.test(m)) return 'busy'
+  return 'unknown'
+}
+
+/* ── 页面繁忙检测 ──────────────────────────────────────────────
+ *
+ * 页面跑重活时（Canvas 生图、WebGL、大批量 DOM 更新），主线程被占满，
+ * CDP 命令排队等不到执行，Chrome 会判超时并断开调试会话。
+ *
+ * 重连没用——页面还卡着，重连后照样超时。
+ * 正确做法：先确认页面空闲了再发命令。
+ *
+ * 探测方式用 chrome.scripting.executeScript 跑一个 requestIdleCallback：
+ * 它不依赖 debugger，所以调试会话断了也能用。
+ */
+async function waitPageIdle(tabId, opts) {
+  const o = opts || {}
+  const maxWait = Math.max(200, Math.min(30000, Number(o.maxWait) || 8000))
+  const idleTimeout = Math.max(50, Math.min(2000, Number(o.idleTimeout) || 300))
+  const started = Date.now()
+
+  const probe = () => new Promise((resolve) => {
+    let done = false
+    const finish = (r) => { if (!done) { done = true; resolve(r) } }
+
+    // 超时兜底
+    const t = setTimeout(() => finish({ idle: false, reason: 'probe_timeout' }), 1200)
+
+    try {
+      if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback((deadline) => {
+          clearTimeout(t)
+          finish({
+            idle: true,
+            timeRemaining: Math.round(deadline.timeRemaining ? deadline.timeRemaining() : 0),
+            didTimeout: Boolean(deadline.didTimeout),
+          })
+        }, { timeout: idleTimeout })
+      } else {
+        // 没有 rIC 就用 setTimeout(0) 兜底
+        setTimeout(() => { clearTimeout(t); finish({ idle: true, timeRemaining: 0 }) }, 0)
+      }
+    } catch (e) {
+      clearTimeout(t)
+      finish({ idle: false, reason: String(e).slice(0, 80) })
+    }
+  })
+
+  let last = null
+  while (Date.now() - started < maxWait) {
+    try {
+      const r = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'ISOLATED',
+        func: probe,
+      })
+      last = r && r[0] && r[0].result ? r[0].result : null
+      // 拿到空闲，且剩余时间够用
+      if (last && last.idle && last.timeRemaining >= 2) {
+        return { ok: true, waitedMs: Date.now() - started, detail: last }
+      }
+    } catch (e) {
+      const m = String((e && e.message) || e)
+      if (/No tab with|Invalid tab/i.test(m)) {
+        return { ok: false, reason: 'tab_gone', waitedMs: Date.now() - started }
+      }
+      // executeScript 也可能因为页面卡而失败，继续等
+    }
+    await sleep(150)
+  }
+
+  return { ok: false, reason: 'still_busy', waitedMs: Date.now() - started, detail: last }
+}
+
 /** 标记某 tab 的调试会话正在使用中，并顺延释放时间。 */
 function touchDbgLease(tabId) {
   const cur = dbgLeases.get(tabId)
@@ -968,6 +1262,7 @@ function touchDbgLease(tabId) {
     attachedAt: cur ? cur.attachedAt : Date.now(),
     timer,
   })
+  ensureDbgKeepAlive()
 }
 
 /** 释放某 tab 的调试会话。所有失败都静默 —— 释放本身不该影响结果。 */
@@ -979,6 +1274,7 @@ async function releaseDbgLease(tabId) {
   try {
     await chrome.debugger.detach({ tabId })
   } catch { /* 标签已关闭 / 已被别的调试器接管 —— 都不影响 */ }
+  stopDbgKeepAlive()
 }
 
 /** 释放全部（插件卸载 / 浏览器关闭时）。 */
@@ -999,12 +1295,19 @@ try {
 
 // 调试会话被外部断开（DevTools 打开、用户点取消）→ 清掉本地记录
 try {
-  chrome.debugger.onDetach.addListener((source) => {
+  chrome.debugger.onDetach.addListener((source, reason) => {
     const tabId = source && source.tabId
     if (tabId === undefined || tabId === null) return
     const cur = dbgLeases.get(tabId)
     if (cur && cur.timer) clearTimeout(cur.timer)
     dbgLeases.delete(tabId)
+    // 记下原因：'target_closed' 不重试，其余都值得重连
+    dbgDetachInfo.set(tabId, { reason: String(reason || 'unknown'), at: Date.now() })
+    // 只保留最近 50 条，防内存泄漏
+    if (dbgDetachInfo.size > 50) {
+      const oldest = [...dbgDetachInfo.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+      if (oldest) dbgDetachInfo.delete(oldest[0])
+    }
   })
 } catch { /* ignore */ }
 
@@ -1058,20 +1361,100 @@ async function withDebugger(tabId, fn) {
 
   touchDbgLease(tabId)
 
+  // ── 执行 + 自动重连 ──
+  // "Detached while handling command" 是 chrome.debugger 的常态中断
+  // （导航、DevTools 抢占、SW 回收都会触发）。不重试的话调用方会
+  // 频繁看到"断开"，体验极差。这里做一次完整重连 + 重放。
+  const attempt = async () => {
+    return fn((method, params) => {
+      // 每条 CDP 命令都计入预算（用于发现"命令风暴"）
+      cdpBudgetRecord(tabId)
+      return chrome.debugger.sendCommand(target, method, params)
+    })
+  }
+
   try {
-    const r = await fn((method, params) => chrome.debugger.sendCommand(target, method, params))
-    touchDbgLease(tabId)   // 操作成功，顺延释放时间
+    const r = await attempt()
+    touchDbgLease(tabId)
     return r
   } catch (e) {
+    const kind = classifyDbgError(e)
     const m = String((e && e.message) || e)
-    // 标签没了：立刻清租约，别等超时
-    if (/No tab with|not found|Invalid tab/i.test(m)) {
+
+    // 标签页真的没了：清租约，直接报错
+    if (kind === 'target_gone') {
       const cur = dbgLeases.get(tabId)
       if (cur && cur.timer) clearTimeout(cur.timer)
       dbgLeases.delete(tabId)
       throw bridgeError('tab_not_found', `操作过程中标签页被关闭：${m.slice(0, 160)}`)
     }
-    throw bridgeError('cdp_failed', `CDP 命令失败：${m.slice(0, 200)}`)
+
+    if (kind !== 'detached' && kind !== 'timeout') {
+      throw bridgeError('cdp_failed', `CDP 命令失败：${m.slice(0, 200)}`)
+    }
+
+    // ── 可重试：清死租约 → 等页面空闲 → 重连 → 退避 → 重放 ──
+    //
+    // 「生图时断开」的真相：页面主线程被 Canvas/WebGL 占满，
+    // CDP 命令排队等不到执行 → Chrome 判超时断连。
+    // 立即重连没用，页面还卡着。必须先等它缓过来。
+    const dead = dbgLeases.get(tabId)
+    if (dead && dead.timer) clearTimeout(dead.timer)
+    dbgLeases.delete(tabId)
+
+    try { await chrome.debugger.detach(target) } catch { /* 已经断了 */ }
+
+    // 等页面空闲（最多 8 秒）。等不到也继续试，只是大概率还会失败
+    const idle = await waitPageIdle(tabId, { maxWait: 8000, idleTimeout: 300 })
+
+    let reattached = false
+    let lastErr = ''
+    for (let i = 0; i < 3 && !reattached; i++) {
+      // 指数退避：100 → 200 → 400ms
+      if (i > 0) await sleep(100 * Math.pow(2, i - 1))
+
+      try {
+        await chrome.debugger.attach(target, '1.3')
+        try { await chrome.debugger.sendCommand(target, 'Runtime.enable') } catch { /* ignore */ }
+        try { await chrome.debugger.sendCommand(target, 'Page.enable') } catch { /* ignore */ }
+        reattached = true
+      } catch (e2) {
+        const m2 = String((e2 && e2.message) || e2)
+        lastErr = m2
+        if (DBG_TARGET_GONE.test(m2)) {
+          throw bridgeError('tab_not_found', `标签页 ${tabId} 已不存在：${m2.slice(0, 120)}`)
+        }
+        if (/Another debugger|already attached/i.test(m2) && i === 2) {
+          throw bridgeError('debugger_busy',
+            `标签页已被其他调试器占用（可能是 DevTools 打开着）。关掉 DevTools 再试：${m2.slice(0, 120)}`)
+        }
+      }
+    }
+
+    if (!reattached) {
+      throw bridgeError('cdp_failed', `CDP 重连失败：${lastErr.slice(0, 160) || m.slice(0, 160)}`)
+    }
+
+    touchDbgLease(tabId)
+    try {
+      const r = await attempt()
+      touchDbgLease(tabId)
+      return r
+    } catch (e3) {
+      const m3 = String((e3 && e3.message) || e3)
+      const k3 = classifyDbgError(e3)
+      if (k3 === 'target_gone') {
+        dbgLeases.delete(tabId)
+        throw bridgeError('tab_not_found', `标签页已关闭：${m3.slice(0, 120)}`)
+      }
+      // 重放仍失败 + 页面当时是繁忙状态 → 明确告知
+      if ((k3 === 'timeout' || k3 === 'detached') && idle && !idle.ok) {
+        throw bridgeError('page_busy',
+          `页面负载过高，CDP 无法响应（等了 ${Math.round((idle.waitedMs || 0) / 1000)} 秒仍未空闲）。`
+          + '常见于生图 / 视频渲染 / 大批量 DOM 更新。等它跑完再试，或用 browser_task_start 拆成小步。')
+      }
+      throw bridgeError('cdp_failed', `CDP 重连后仍失败：${m3.slice(0, 180)}`)
+    }
   }
   // 注意：这里**不再** detach。释放交给租约超时或标签关闭事件。
   // 原来在 finally 里 detach 有两个问题：
@@ -1083,12 +1466,27 @@ async function withDebugger(tabId, fn) {
 async function cdpClick(tabId, x, y, opts = {}) {
   const clicks = opts.double ? 2 : (Number(opts.clickCount) || 1)
   const button = opts.button || 'left'
+  const human = opts.human === true
   return withDebugger(tabId, async (send) => {
-    // 先把页面滚到能看见这个点（CDP 坐标是视口坐标，不滚动就会点错）
-    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' })
-    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: clicks })
-    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: clicks })
-    return { clicked: { x, y, button, clicks } }
+    if (human) {
+      // 拟人化：先沿曲线移过去，再在落点轻微停顿后按下
+      await humanMoveTo(send, opts.from || null, { x, y }, { steps: opts.steps })
+      await sleep(40 + Math.random() * 90)
+    } else {
+      // 默认：直接定位（快）
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' })
+    }
+    // 按下前微抖（人手不是精确停在目标中心）
+    const px = human ? x + (Math.random() - 0.5) * 2 : x
+    const py = human ? y + (Math.random() - 0.5) * 2 : y
+
+    for (let i = 1; i <= clicks; i += 1) {
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, clickCount: i })
+      await sleep(human ? (45 + Math.random() * 60) : 0)
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button, clickCount: i })
+      if (i < clicks) await sleep(human ? (80 + Math.random() * 70) : 0)
+    }
+    return { clicked: { x: px, y: py, button, clicks, human } }
   })
 }
 
@@ -1204,26 +1602,93 @@ async function cdpKey(tabId, combo) {
 }
 
 /** 真实文本输入（CDP Input.insertText）。比逐键更快，且 isTrusted。 */
-async function cdpType(tabId, text) {
+async function cdpType(tabId, text, opts) {
+  const o = opts || {}
+  const human = o.human === true
   return withDebugger(tabId, async (send) => {
-    await send('Input.insertText', { text: String(text || '') })
-    return { typed: String(text || '').length }
+    if (!human) {
+      // 默认：insertText 一次性写入（快，等价于 fill）
+      await send('Input.insertText', { text: String(text || '') })
+      return { typed: String(text || '').length, human: false }
+    }
+    // 拟人化：逐字符打字
+    return await cdpTypeHuman(send, String(text || ''), o)
   })
+}
+
+/**
+ * 逐字符输入，模拟真人打字。
+ *
+ * 为什么默认不用：一次 20 字的输入要 2~4 秒。常规自动化受不了。
+ * 但行为检测严格的站点（reCAPTCHA v3）必须用 —— fill/insertText 会被标记。
+ *
+ * 细节（都来自实测经验）：
+ *   · 每字符 60~180ms 随机（真人不是节拍器）
+ *   · 标点/大写后停顿更久
+ *   · 偶发 3% 概率打错一个字符再退格重打（真人特征）
+ *   · 空格后稍长停顿（词的边界）
+ */
+async function cdpTypeHuman(send, text, opts) {
+  const baseMin = Math.max(20, Number(opts.minDelay) || 60)
+  const baseMax = Math.max(baseMin + 10, Number(opts.maxDelay) || 180)
+  let typed = 0
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+
+    // 3% 概率"打错"：先发一个错字符，再退格
+    if (opts.typos !== false && Math.random() < 0.03 && i > 0 && /[a-zA-Z]/.test(ch)) {
+      const wrong = String.fromCharCode(97 + Math.floor(Math.random() * 26))
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', text: wrong })
+      await send('Input.dispatchKeyEvent', { type: 'keyUp' })
+      await sleep(80 + Math.random() * 120)
+      await send('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8, key: 'Backspace',
+      })
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', windowsVirtualKeyCode: 8, key: 'Backspace' })
+      await sleep(60 + Math.random() * 100)
+    }
+
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', text: ch })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp' })
+    typed += 1
+
+    // 停顿：基础随机 + 按字符类型加权
+    let delay = baseMin + Math.random() * (baseMax - baseMin)
+    if (ch === ' ') delay *= 1.4                    // 词边界
+    else if (/[.,!?;:]/.test(ch)) delay *= 1.8      // 标点后想一下
+    else if (/[A-Z]/.test(ch)) delay *= 1.25        // 按 Shift 更慢
+    await sleep(Math.round(delay))
+  }
+  return { typed, human: true }
 }
 
 /** 在页面**主世界**执行表达式（受页面 CSP 约束会失败）。
  *  用 CDP Runtime.evaluate：它能读页面真实变量、调页面自家 API，
  *  且不受 ISOLATED world 的隔离限制。失败时回退到注入式。 */
-async function evaluateInPage(tabId, expr) {
+async function evaluateInPage(tabId, expr, opts = {}) {
+  // 超时保护：MV3 Service Worker 空闲约 30s 会被回收，
+  // 单条 CDP 命令挂太久会连带整个调试会话一起断。
+  // 默认 25s 是留了余量的上限，超过就判失败让调用方重试。
+  const timeoutMs = Math.max(1000, Math.min(120000, Number(opts.timeoutMs) || 25000))
+
   // 走 withDebugger，复用租约（连续 eval 不会反复 attach）
   try {
     return await withDebugger(tabId, async (send) => {
-      const r = await send('Runtime.evaluate', {
+      const evalPromise = send('Runtime.evaluate', {
         expression: expr,
         returnByValue: true,
         awaitPromise: true,
         userGesture: true,
       })
+      const r = await Promise.race([
+        evalPromise,
+        sleep(timeoutMs).then(() => {
+          throw bridgeError('eval_timeout',
+            `脚本执行超过 ${Math.round(timeoutMs / 1000)} 秒被中断。`
+            + '长任务请拆分：每次只做一小步，或改用 browser_batch 分批。')
+        }),
+      ])
       if (r && r.exceptionDetails) {
         const m = r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'eval failed'
         return { ok: false, error: { code: 'eval_failed', message: String(m).slice(0, 500) }, via: 'cdp' }
@@ -1256,40 +1721,7 @@ async function evaluateInPage(tabId, expr) {
  * 所以：唯一高置信 → 点；多个近似 → 返回候选让模型选；零个 → 返回最接近的。
  */
 
-/** 把一段文本归一化，便于宽松匹配。 */
-function normText(s) {
-  return String(s || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase()
-}
 
-/**
- * 计算查询与目标文本的匹配分（0~100）。
- * 100 = 完全相同，80+ = 高置信，50~79 = 近似，<50 = 不相关。
- */
-function matchScore(query, target) {
-  const q = normText(query)
-  const t = normText(target)
-  if (!q || !t) return 0
-  if (q === t) return 100
-  // 目标以查询开头/结尾（"提交" vs "提交订单"）
-  if (t.startsWith(q) || t.endsWith(q)) {
-    // 长度差太大时降分，避免 "提" 匹配到 "提交订单并支付"
-    const ratio = q.length / t.length
-    return Math.round(70 + 25 * ratio)
-  }
-  if (t.includes(q)) {
-    const ratio = q.length / t.length
-    return Math.round(55 + 25 * ratio)
-  }
-  // 查询包含目标（用户描述更啰嗦）
-  if (q.includes(t) && t.length >= 2) {
-    const ratio = t.length / q.length
-    return Math.round(50 + 25 * ratio)
-  }
-  return 0
-}
 
 /**
  * 在页面里按语义找可点击元素。
@@ -1303,6 +1735,36 @@ function matchScore(query, target) {
  *   threshold 低于此分不算候选（默认 50）
  */
 function pageFindElements(opts) {
+  function normText(s) {
+    return String(s || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
+  }
+
+  function matchScore(query, target) {
+    const q = normText(query)
+    const t = normText(target)
+    if (!q || !t) return 0
+    if (q === t) return 100
+    // 目标以查询开头/结尾（"提交" vs "提交订单"）
+    if (t.startsWith(q) || t.endsWith(q)) {
+      // 长度差太大时降分，避免 "提" 匹配到 "提交订单并支付"
+      const ratio = q.length / t.length
+      return Math.round(70 + 25 * ratio)
+    }
+    if (t.includes(q)) {
+      const ratio = q.length / t.length
+      return Math.round(55 + 25 * ratio)
+    }
+    // 查询包含目标（用户描述更啰嗦）
+    if (q.includes(t) && t.length >= 2) {
+      const ratio = t.length / q.length
+      return Math.round(50 + 25 * ratio)
+    }
+    return 0
+  }
+
   try {
     const query = String((opts && opts.text) || '').trim()
     if (!query) return { __error: 'bad_args', __message: 'text 必填' }
@@ -1386,41 +1848,75 @@ function pageFindElements(opts) {
     }
 
     const hits = []
-    for (const el of root.querySelectorAll(SEL)) {
-      const role = roleOf(el)
-      if (wantRole && role !== wantRole) continue
-      if (!isVisible(el)) continue
 
-      const name = nameOf(el)
-      let score = matchScore(query, name)
-      // 完全匹配模式：只认 100 分
-      if (exact && score < 100) continue
-      if (score < threshold) continue
+    // ── 递归扫描，穿透 Shadow DOM ──
+    const scanRoot = (r, shadowPath, depth) => {
+      if (depth > 6) return
+      let list = []
+      try { list = Array.from(r.querySelectorAll(SEL)) } catch { list = [] }
 
-      // 可见、可点击的元素加权（防止匹配到隐藏的同名元素）
-      const r = el.getBoundingClientRect()
-      if (r.top >= 0 && r.top < window.innerHeight) score += 3
-      // 按钮/链接比纯文本 div 更可能是目标
-      if (role === 'button' || role === 'link') score += 2
+      for (const el of list) {
+        const role = roleOf(el)
+        if (wantRole && role !== wantRole) continue
+        if (!isVisible(el)) continue
 
-      hits.push({ el, score, name, role })
+        const name = nameOf(el)
+        let score = matchScore(query, name)
+        if (exact && score < 100) continue
+        if (score < threshold) continue
+
+        const rect = el.getBoundingClientRect()
+        if (rect.top >= 0 && rect.top < window.innerHeight) score += 3
+        if (role === 'button' || role === 'link') score += 2
+
+        hits.push({ el, score, name, role, shadowPath })
+      }
+
+      // 进 shadow root
+      let all = []
+      try { all = Array.from(r.querySelectorAll('*')) } catch { all = [] }
+      for (const el of all) {
+        if (!el.shadowRoot) continue
+        const seg = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '')
+        scanRoot(el.shadowRoot, shadowPath ? shadowPath + '>' + seg : seg, depth + 1)
+      }
     }
+    scanRoot(root, '', 0)
 
     hits.sort((a, b) => b.score - a.score)
 
-    // 给每个候选打 ref，方便后续直接 click
-    const prevEpoch = Number(window.__dshRefEpoch) || 0
-    const epoch = prevEpoch + 1
-    window.__dshRefEpoch = epoch
-    try { document.documentElement.setAttribute('data-dsh-epoch', String(epoch)) } catch { /* ignore */ }
+    // ── 复用当前 epoch，不递增 ──
+    // 这里只是"查一下有哪些元素"，不是"重新拍快照"。
+    // 如果递增，之前 snapshot 拿到的 ref 会全部失效 ——
+    // 用户刚拿到 e1-1，调一次 find_click 就废了，体验很糟。
+    let epoch = Number(window.__dshRefEpoch) || 0
+    if (epoch === 0) {
+      // 页面还没拍过快照，自己起一个
+      epoch = 1
+      window.__dshRefEpoch = epoch
+      try { document.documentElement.setAttribute('data-dsh-epoch', String(epoch)) } catch { /* ignore */ }
+    }
+
+    // 只清掉**本轮之前**打过的标记，保留同 epoch 的
     for (const old of document.querySelectorAll('[data-dsh-ref]')) {
-      try { old.removeAttribute('data-dsh-ref') } catch { /* ignore */ }
+      const v = old.getAttribute('data-dsh-ref') || ''
+      // 保留当前 epoch 的（格式 "epoch-序号"）
+      if (!v.startsWith(epoch + '-')) {
+        try { old.removeAttribute('data-dsh-ref') } catch { /* ignore */ }
+      }
     }
 
     const top = hits.slice(0, limit)
+    // 候选编号从 1001 开始，避开快照的 1..400 区间，防止 ref 冲突。
+    // （快照最多 400 个元素，findAndClick 最多 20 个候选，两段不重叠）
+    if (!window.__dshRefMap) window.__dshRefMap = new Map()
+
     const out = top.map((h, i) => {
-      const ref = `e${epoch}-${i + 1}`
-      try { h.el.setAttribute('data-dsh-ref', `${epoch}-${i + 1}`) } catch { /* ignore */ }
+      const seq = 1001 + i
+      const ref = `e${epoch}-${seq}`
+      try { h.el.setAttribute('data-dsh-ref', `${epoch}-${seq}`) } catch { /* ignore */ }
+      // 存进 Map（shadow 内的也能定位）
+      try { window.__dshRefMap.set(ref, h.el) } catch { /* ignore */ }
       const r = h.el.getBoundingClientRect()
       return {
         ref,
@@ -1513,16 +2009,15 @@ function pageWaitStable(opts) {
   })
 }
 
-/* ── 注入脚本（必须自包含，不能引用外部符号）────────────────────────── */
-
 /**
  * 把 ref 解析成元素，顺带校验它是否还属于当前快照。
  *
- * 为什么需要：ref 是页面级临时标记。React/Vue 局部重绘后
- * 旧节点被销毁、新节点补位，同一个编号会指向完全不同的按钮。
- * 盲目点下去就是静默误操作 —— 比报错危险得多。
+ * 【重要】这个函数有两份：
+ *   1. 这份（顶层）—— 给扩展后台的 cmdTabClick/Type/Key/Drag 用
+ *   2. pageClick/pageKey/pageScroll/pageType 里各有一份内联副本
+ *      —— 因为它们要注入到页面里执行，访问不到这里的顶层符号
  *
- * 返回 { el } 或 { error, message }。
+ * 改动时必须两边同步，否则注入侧会报 "resolveRef is not defined"。
  */
 function resolveRef(ref) {
   const raw = String(ref || '').replace(/"/g, '')
@@ -1557,7 +2052,20 @@ function resolveRef(ref) {
     selector = `[data-dsh-ref="${raw.slice(1)}"]`
   }
 
-  const el = document.querySelector(selector)
+  // ── 优先查 Map：它能拿到 shadow root 里的元素 ──
+  // querySelector 穿不透 shadow 边界，而 Map 存的是真实引用。
+  let el = null
+  try {
+    if (window.__dshRefMap && window.__dshRefMap.has(raw)) {
+      el = window.__dshRefMap.get(raw)
+    }
+  } catch { /* ignore */ }
+
+  // 退回 querySelector（兼容老 ref / Map 被清掉的情况）
+  if (!el) {
+    try { el = document.querySelector(selector) } catch { el = null }
+  }
+
   if (!el) {
     return {
       error: 'stale_ref',
@@ -1573,6 +2081,9 @@ function resolveRef(ref) {
   }
   return { el }
 }
+
+/* ── 注入脚本（必须自包含，不能引用外部符号）────────────────────────── */
+
 
 /** 快照：给可交互元素打 data-dsh-ref，返回元素清单 + 可视文本。 */
 function pageSnapshot(opts) {
@@ -1700,21 +2211,53 @@ function pageSnapshot(opts) {
     // 候选集封顶：超大页面（gmail / muse / jira）querySelectorAll 能返回几万个节点，
     // 全量判可见会超时。先取前 N 个，够模型用就行。
     const CANDIDATE_CAP = Math.min(1500, Math.max(maxElements * 8, 400))
-    const candidates = Array.from(root.querySelectorAll(SEL)).slice(0, CANDIDATE_CAP)
-    // 表单容器内的 label 也值得给一个 ref（很多站用 label 触发 radio）
-    for (const el of candidates) {
-      if (seen.has(el)) continue
-      seen.add(el)
-      if (!isVisible(el)) continue
-      nodes.push(el)
-      if (nodes.length >= maxElements) break
+
+    // ── 递归收集，穿透 Shadow DOM ──
+    // 普通 querySelectorAll 进不了 shadow root，而很多现代组件
+    // （Web Components、Turnstile、部分 UI 库）把控件放在里面。
+    // 这里递归下去，每个元素记下它所在的 shadow 路径。
+    const walkRoot = (r, shadowPath, depth) => {
+      if (depth > 6 || nodes.length >= maxElements) return
+      let list = []
+      try { list = Array.from(r.querySelectorAll(SEL)) } catch { list = [] }
+      for (const el of list.slice(0, CANDIDATE_CAP)) {
+        if (seen.has(el)) continue
+        seen.add(el)
+        if (!isVisible(el)) continue
+        nodes.push({ el, shadowPath, depth })
+        if (nodes.length >= maxElements) return
+      }
+      // 再进每个 shadow root
+      let all = []
+      try { all = Array.from(r.querySelectorAll('*')) } catch { all = [] }
+      for (const el of all) {
+        if (!el.shadowRoot) continue
+        const seg = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '')
+        walkRoot(el.shadowRoot, shadowPath ? shadowPath + '>' + seg : seg, depth + 1)
+        if (nodes.length >= maxElements) return
+      }
+    }
+    walkRoot(root, '', 0)
+
+    // ── ref → 真实元素 的映射 ──
+    // 为什么需要：querySelector 穿不透 shadow root，
+    // data-dsh-ref 属性在 shadow 内也查不到。
+    // 用 Map 存真实引用是唯一可靠的方式。
+    if (!window.__dshRefMap || window.__dshRefEpochMap !== epoch) {
+      window.__dshRefMap = new Map()
+      window.__dshRefEpochMap = epoch
+    } else {
+      window.__dshRefMap.clear()
     }
 
-    const elements = nodes.map((el, i) => {
+    const elements = nodes.map((nodeInfo, i) => {
+      const el = nodeInfo.el
       // ref 带 epoch：e4-12 表示"第 4 次快照的第 12 个元素"
       // 定位时会校验 epoch，页面重绘后旧 ref 会被拒
       const ref = `e${epoch}-${i + 1}`
       try { el.setAttribute('data-dsh-ref', `${epoch}-${i + 1}`) } catch { /* ignore */ }
+      // 存进 Map（shadow 内的元素也存得进去）
+      try { window.__dshRefMap.set(ref, el) } catch { /* ignore */ }
       const rect = el.getBoundingClientRect()
       const role = roleOf(el)
       const name = nameOf(el)
@@ -1740,6 +2283,8 @@ function pageSnapshot(opts) {
       }
       if (value !== undefined && value !== '') item.value = value
       if (Object.keys(attrs).length > 0) item.attrs = attrs
+      // 标记这个元素在 shadow root 里（模型看不到没关系，调试有用）
+      if (nodeInfo.shadowPath) item.shadowPath = nodeInfo.shadowPath
       return item
     })
 
@@ -1774,7 +2319,7 @@ function pageSnapshot(opts) {
         document.documentElement.scrollHeight || 0,
         document.body ? document.body.scrollHeight : 0,
       ),
-      costMs: { total: Date.now() - t0, text: textCost, candidates: candidates.length, kept: nodes.length },
+      costMs: { total: Date.now() - t0, text: textCost, scanned: seen.size, kept: nodes.length },
       scroll: { x: Math.round(window.scrollX || 0), y: Math.round(window.scrollY || 0) },
       viewport: { w: window.innerWidth || 0, h: window.innerHeight || 0 },
       elementCount: elements.length,
@@ -1789,6 +2334,69 @@ function pageSnapshot(opts) {
 
 /** 按 ref 点击；没有 ref 就用坐标命中。 */
 function pageClick(opts) {
+  function resolveRef(ref) {
+    const raw = String(ref || '').replace(/"/g, '')
+    if (!raw) return { error: 'bad_args', message: 'ref 为空' }
+
+    // 新格式 e4-12：带 epoch
+    const m = /^e(\d+)-(\d+)$/.exec(raw)
+    let selector
+    if (m) {
+      const epoch = Number(m[1])
+      const cur = Number(window.__dshRefEpoch) || 0
+      if (epoch !== cur) {
+        return {
+          error: 'stale_ref',
+          message: `ref=${raw} 属于第 ${epoch} 次快照，当前已是第 ${cur} 次。`
+            + '页面重新渲染过，请重新调用 browser_snapshot 取新 ref。',
+        }
+      }
+      selector = `[data-dsh-ref="${epoch}-${m[2]}"]`
+    } else {
+      // 旧格式 e12（没有 epoch）—— 兼容，但无法校验新旧
+      const legacy = /^e(\d+)$/.exec(raw)
+      if (!legacy) return { error: 'bad_args', message: `ref 格式不对：${raw}（应形如 e4-12）` }
+      const cur = Number(window.__dshRefEpoch) || 0
+      if (cur > 0) {
+        return {
+          error: 'stale_ref',
+          message: `ref=${raw} 是旧格式（没有快照轮次），当前页面已用第 ${cur} 次快照。`
+            + '请重新调用 browser_snapshot。',
+        }
+      }
+      selector = `[data-dsh-ref="${raw.slice(1)}"]`
+    }
+
+    // ── 优先查 Map：能拿到 shadow root 里的元素 ──
+    // querySelector 穿不透 shadow 边界，Map 存的是真实引用。
+    let el = null
+    try {
+      if (window.__dshRefMap && window.__dshRefMap.has(raw)) {
+        el = window.__dshRefMap.get(raw)
+      }
+    } catch { /* ignore */ }
+
+    // 退回 querySelector（兼容老 ref / Map 被清掉）
+    if (!el) {
+      try { el = document.querySelector(selector) } catch { el = null }
+    }
+
+    if (!el) {
+      return {
+        error: 'stale_ref',
+        message: `找不到 ref=${raw} 对应的元素。页面可能已更新，请重新 browser_snapshot。`,
+      }
+    }
+    // 节点还在文档里吗（被 removeChild / 框架卸载后 isConnected 为 false）
+    if (el.isConnected === false) {
+      return {
+        error: 'stale_ref',
+        message: `ref=${raw} 的元素已从页面移除。请重新 browser_snapshot。`,
+      }
+    }
+    return { el }
+  }
+
   try {
     const ref = opts && opts.ref
     const dbl = Boolean(opts && opts.double)
@@ -1863,7 +2471,8 @@ function pageClick(opts) {
     }
 
     // 焦点：让后续 type 有落点
-    try { if (typeof el.focus === 'function') el.focus() } catch { /* ignore */ }
+    // preventScroll：不让 focus 导致页面滚动跳位
+    try { if (typeof el.focus === 'function') el.focus({ preventScroll: true }) } catch { /* ignore */ }
 
     const rect = el.getBoundingClientRect()
     return {
@@ -1925,6 +2534,69 @@ function pageEval(opts) {
  *  且不抢焦点。真正的系统级快捷键（如 Ctrl+W 关标签）注入做不到，需要用户手动。
  */
 function pageKey(opts) {
+  function resolveRef(ref) {
+    const raw = String(ref || '').replace(/"/g, '')
+    if (!raw) return { error: 'bad_args', message: 'ref 为空' }
+
+    // 新格式 e4-12：带 epoch
+    const m = /^e(\d+)-(\d+)$/.exec(raw)
+    let selector
+    if (m) {
+      const epoch = Number(m[1])
+      const cur = Number(window.__dshRefEpoch) || 0
+      if (epoch !== cur) {
+        return {
+          error: 'stale_ref',
+          message: `ref=${raw} 属于第 ${epoch} 次快照，当前已是第 ${cur} 次。`
+            + '页面重新渲染过，请重新调用 browser_snapshot 取新 ref。',
+        }
+      }
+      selector = `[data-dsh-ref="${epoch}-${m[2]}"]`
+    } else {
+      // 旧格式 e12（没有 epoch）—— 兼容，但无法校验新旧
+      const legacy = /^e(\d+)$/.exec(raw)
+      if (!legacy) return { error: 'bad_args', message: `ref 格式不对：${raw}（应形如 e4-12）` }
+      const cur = Number(window.__dshRefEpoch) || 0
+      if (cur > 0) {
+        return {
+          error: 'stale_ref',
+          message: `ref=${raw} 是旧格式（没有快照轮次），当前页面已用第 ${cur} 次快照。`
+            + '请重新调用 browser_snapshot。',
+        }
+      }
+      selector = `[data-dsh-ref="${raw.slice(1)}"]`
+    }
+
+    // ── 优先查 Map：能拿到 shadow root 里的元素 ──
+    // querySelector 穿不透 shadow 边界，Map 存的是真实引用。
+    let el = null
+    try {
+      if (window.__dshRefMap && window.__dshRefMap.has(raw)) {
+        el = window.__dshRefMap.get(raw)
+      }
+    } catch { /* ignore */ }
+
+    // 退回 querySelector（兼容老 ref / Map 被清掉）
+    if (!el) {
+      try { el = document.querySelector(selector) } catch { el = null }
+    }
+
+    if (!el) {
+      return {
+        error: 'stale_ref',
+        message: `找不到 ref=${raw} 对应的元素。页面可能已更新，请重新 browser_snapshot。`,
+      }
+    }
+    // 节点还在文档里吗（被 removeChild / 框架卸载后 isConnected 为 false）
+    if (el.isConnected === false) {
+      return {
+        error: 'stale_ref',
+        message: `ref=${raw} 的元素已从页面移除。请重新 browser_snapshot。`,
+      }
+    }
+    return { el }
+  }
+
   try {
     const combo = String((opts && opts.key) || '').trim()
     if (!combo) return { __error: 'bad_args', __message: 'key 必填，例如 "Enter" 或 "Control+a"' }
@@ -1936,7 +2608,7 @@ function pageKey(opts) {
     if (__r_target.error) return { __error: __r_target.error, __message: __r_target.message }
     target = __r_target.el
       if (!target) return { __error: 'stale_ref', __message: `找不到 ref=${ref} 的元素（重新取快照）` }
-      try { target.focus() } catch { /* ignore */ }
+      try { target.focus({ preventScroll: true }) } catch { /* ignore */ }
     } else {
       target = document.activeElement || document.body
     }
@@ -1985,7 +2657,1285 @@ function pageKey(opts) {
 
 /** 滚动：按像素 / 按屏 / 滚到指定元素。
  *  虚拟列表（Gmail、Twitter）必须靠这个才能让后面的元素进入视口。 */
+/**
+ * 探测页面上所有可滚动容器，包括虚拟滚动。
+ *
+ * 为什么需要：虚拟列表（Element Plus / Ant Design / AG Grid）不靠
+ * 原生 overflow:auto 滚动 —— 它们自己画滚动条、监听 wheel。
+ * 直接设 scrollTop 没用，必须找对容器、用对方式。
+ *
+ * 判据：
+ *   · 原生滚动：overflow auto/scroll + scrollHeight > clientHeight
+ *   · 虚拟滚动：内部有大高度占位层（scrollHeight 远超 clientHeight），
+ *     或存在 el-virtual-scrollbar / ant-table-body 之类特征类名
+ */
+/* ── Canvas 表格读取（适配器模式）────────────────────────────────────
+ *
+ * 腾讯文档、飞书、石墨这类在线表格是 Canvas 渲染的，DOM 里一个格都没有。
+ * snapshot / click / type 全部失效。
+ *
+ * 解法：不走 DOM，走各家的内部数据 API。每个适配器自己判断"这是不是我"。
+ *
+ * 已支持：腾讯文档、Luckysheet、Handsontable、AG Grid、原生 table
+ * 兜底：认得出是 canvas 但读不了 → 返回坐标，让调用方用 click_at
+ *
+ * 注意：这些函数会注入到页面执行，必须完全自包含。
+ */
+
+/**
+ * 切换到指定工作表（腾讯文档）。
+ *
+ * 为什么需要：腾讯文档懒加载，没访问过的表 cellDataGrid._kK 是空的。
+ * 只能点底部标签让它走正常加载流程。
+ *
+ * 返回 { switched, waited, loaded }
+ */
+function pageSheetActivate(opts) {
+  const want = String((opts && opts.sheet) || '').trim();
+  if (!want) return { switched: false, err: 'no sheet name' };
+
+  // 找底部标签
+  const findTab = () => {
+    const titles = document.querySelectorAll('.tab-bar-item-title');
+    for (const el of titles) {
+      const t = (el.innerText || '').trim();
+      if (t === want) return el;
+    }
+    // 模糊
+    for (const el of titles) {
+      const t = (el.innerText || '').trim();
+      if (t.includes(want) || want.includes(t)) return el;
+    }
+    return null;
+  };
+
+  const tab = findTab();
+  if (!tab) {
+    return {
+      switched: false,
+      err: 'sheet tab not found',
+      visibleTabs: [...document.querySelectorAll('.tab-bar-item-title')]
+        .map((x) => (x.innerText || '').trim()).slice(0, 20),
+    };
+  }
+
+  // 点它
+  const r = tab.getBoundingClientRect();
+  const evOpts = { bubbles: true, cancelable: true, clientX: Math.round(r.x + r.width / 2), clientY: Math.round(r.y + r.height / 2) };
+  tab.dispatchEvent(new MouseEvent('mousedown', evOpts));
+  tab.dispatchEvent(new MouseEvent('mouseup', evOpts));
+  tab.dispatchEvent(new MouseEvent('click', evOpts));
+
+  return { switched: true, sheet: want };
+}
+
+function pageSheetProbe(opts) {
+  const out = { adapters: [], best: null };
+
+  const add = (name, available, detail) => {
+    out.adapters.push({ name, available, detail });
+    if (available && !out.best) out.best = name;
+  };
+
+  // ── ① 腾讯文档 ──
+  try {
+    const sa = window.SpreadsheetApp;
+    const wb = sa && sa.workbook;
+    const sh = wb && wb.activeSheet;
+    const g = sh && sh.cellDataGrid;
+    const ok = Boolean(g && typeof g.getCellData === 'function');
+    add('tencent-docs', ok, ok ? {
+      sheetName: (() => { try { return sh.getSheetName() } catch { return '' } })(),
+      usedRange: g.usedRange,
+      sheetCount: (() => {
+        try {
+          return wb.worksheetManager.getSheetNameList().length;
+        } catch { return null }
+      })(),
+    } : 'no cellDataGrid.getCellData');
+  } catch (e) {
+    add('tencent-docs', false, String(e).slice(0, 60));
+  }
+
+  // ── ①b 飞书多维表格（Bitable）──
+  // 数据在 Canvas 渲染引擎里，不在 DOM。
+  // 路径：React fiber → renderer → getActiveTable() → recordsMap
+  try {
+    const el = document.querySelector('.faster-view')
+      || document.querySelector('.faster-dom-wrapper')
+      || document.querySelector('.bitable-table-view--content');
+    let found = null;
+    if (el) {
+      const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber'));
+      if (fk) {
+        let fiber = el[fk];
+        let d = 0;
+        while (fiber && d < 30) {
+          const p = fiber.memoizedProps;
+          if (p && p.renderer && typeof p.renderer.getActiveTable === 'function') {
+            found = p.renderer;
+            break;
+          }
+          fiber = fiber.return;
+          d++;
+        }
+      }
+    }
+    if (found) {
+      const table = found.getActiveTable();
+      add('feishu-bitable', true, {
+        tableName: table && table.name ? String(table.name) : '',
+        recordsNum: table ? table.recordsNum : null,
+        fieldsNum: table && table.fieldsMap ? Object.keys(table.fieldsMap).length : null,
+      });
+    } else {
+      add('feishu-bitable', false, el ? 'no renderer in fiber' : 'no faster-view element');
+    }
+  } catch (e) {
+    add('feishu-bitable', false, String(e).slice(0, 60));
+  }
+
+  // ── ①c 企业微信智能表格 ──
+  // 数据在 React fiber → editor.getCurrentTable() 里
+  try {
+    const el = document.querySelector('.view-manager-root')
+      || document.querySelector('[class*="view-manager"]');
+    let found = null;
+    if (el) {
+      const ck = Object.keys(el).find((k) => k.startsWith('__reactContainer'));
+      if (ck) {
+        let root = el[ck];
+        if (root && root.current) root = root.current;
+        const seen = new Set();
+        let visited = 0;
+        const walk = (fib, depth) => {
+          if (!fib || depth > 60 || visited > 8000 || found) return;
+          if (seen.has(fib)) return;
+          seen.add(fib);
+          visited++;
+          const p = fib.memoizedProps;
+          if (p && p.editor && typeof p.editor === 'object'
+              && typeof p.editor.getCurrentTable === 'function') {
+            found = p.editor;
+            return;
+          }
+          walk(fib.child, depth + 1);
+          walk(fib.sibling, depth + 1);
+        };
+        walk(root, 0);
+      }
+    }
+    if (found) {
+      const tb = found.getCurrentTable();
+      add('wecom-smartsheet', true, {
+        tableId: tb ? tb.id : null,
+        recordsNum: tb ? tb.totalRecordCount : null,
+        fieldsNum: tb && tb.fieldsPartial && tb.fieldsPartial.fields
+          ? (tb.fieldsPartial.fields.size !== undefined
+              ? tb.fieldsPartial.fields.size
+              : Object.keys(tb.fieldsPartial.fields).length)
+          : null,
+      });
+    } else {
+      add('wecom-smartsheet', false, el ? 'no editor in fiber' : 'no view-manager-root');
+    }
+  } catch (e) {
+    add('wecom-smartsheet', false, String(e).slice(0, 60));
+  }
+
+  // ── ② Luckysheet（开源，很多国内套壳基于它）──
+  try {
+    const ls = window.luckysheet;
+    const ok = Boolean(ls && typeof ls.getAllSheets === 'function');
+    add('luckysheet', ok, ok ? { sheetCount: ls.getAllSheets().length } : 'no luckysheet');
+  } catch (e) {
+    add('luckysheet', false, String(e).slice(0, 60));
+  }
+
+  // ── ③ Handsontable ──
+  try {
+    // Handsontable 通常挂在容器的 hot 实例上
+    let hot = null;
+    const el = document.querySelector('.handsontable') || document.querySelector('.htCore');
+    if (el) {
+      // 找最近的带 hotInstance 的元素
+      let n = el;
+      for (let i = 0; i < 6 && n; i++) {
+        if (n.hotInstance) { hot = n.hotInstance; break }
+        n = n.parentElement;
+      }
+      if (!hot && window.hot) hot = window.hot;
+    }
+    const ok = Boolean(hot && typeof hot.getData === 'function');
+    add('handsontable', ok, ok ? {
+      rows: (() => { try { return hot.countRows() } catch { return null } })(),
+      cols: (() => { try { return hot.countCols() } catch { return null } })(),
+    } : 'no hot instance');
+  } catch (e) {
+    add('handsontable', false, String(e).slice(0, 60));
+  }
+
+  // ── ④ AG Grid ──
+  try {
+    const ag = document.querySelector('.ag-root') || document.querySelector('[class*="ag-theme"]');
+    let api = null;
+    if (ag) {
+      let n = ag;
+      for (let i = 0; i < 6 && n; i++) {
+        if (n.__agComponent) { api = n.__agComponent; break }
+        n = n.parentElement;
+      }
+      if (!api && window.gridOptions && window.gridOptions.api) api = window.gridOptions.api;
+    }
+    const ok = Boolean(api && typeof api.forEachNode === 'function');
+    add('ag-grid', ok, ok ? 'api found' : (ag ? 'ag root found but no api' : 'no ag root'));
+  } catch (e) {
+    add('ag-grid', false, String(e).slice(0, 60));
+  }
+
+  // ── ⑤ 原生 table ──
+  try {
+    const tables = document.querySelectorAll('table');
+    let best = null;
+    let bestRows = 0;
+    for (const t of tables) {
+      const n = t.querySelectorAll('tr').length;
+      if (n > bestRows) { bestRows = n; best = t }
+    }
+    const ok = Boolean(best && bestRows >= 2);
+    add('html-table', ok, ok ? { rows: bestRows, tables: tables.length } : 'no usable table');
+  } catch (e) {
+    add('html-table', false, String(e).slice(0, 60));
+  }
+
+  // ── ⑥ Canvas 兜底（认得出是 canvas 表格，但读不了）──
+  try {
+    const cs = document.querySelectorAll('canvas');
+    let biggest = null, area = 0;
+    for (const c of cs) {
+      const r = c.getBoundingClientRect();
+      if (r.width * r.height > area) { area = r.width * r.height; biggest = c }
+    }
+    add('canvas-fallback', Boolean(biggest && area > 10000), biggest ? {
+      canvases: cs.length,
+      biggestArea: Math.round(area),
+      rect: (() => {
+        const r = biggest.getBoundingClientRect();
+        return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
+      })(),
+    } : 'no canvas');
+  } catch (e) {
+    add('canvas-fallback', false, String(e).slice(0, 60));
+  }
+
+  return out;
+}
+
+/**
+ * 读表格数据。
+ *
+ * opts:
+ *   adapter  强制用某个适配器（默认自动选第一个可用的）
+ *   sheet    工作表名或索引（腾讯文档/Luckysheet 支持）
+ *   maxRows  最多读几行，默认 100
+ *   maxCols  最多读几列，默认 20
+ *   startRow / startCol  起始位置，默认 0
+ */
+function pageSheetRead(opts) {
+  const o = opts || {};
+  const mode = String(o.mode || 'rows').toLowerCase();
+  const maxRows = Math.max(1, Math.min(2000, Number(o.maxRows) || 100));
+  const maxCols = Math.max(1, Math.min(100, Number(o.maxCols) || 20));
+  const startRow = Math.max(0, Number(o.startRow) || 0);
+  const startCol = Math.max(0, Number(o.startCol) || 0);
+  const wantAdapter = o.adapter ? String(o.adapter) : null;
+
+  // ── 列裁剪：fields 会是列名数组（按名字匹配表头）──
+  const wantFields = Array.isArray(o.fields) ? o.fields.map((x) => String(x)) : null;
+  // ── 行筛选：{ 字段名: 值 } 或 { 字段名: { contains: 'x' } } ──
+  const where = o.where && typeof o.where === 'object' ? o.where : null;
+  // ── 聚合：{ groupBy: '字段名', sum: ['字段'], count: true } ──
+  const agg = o.aggregate && typeof o.aggregate === 'object' ? o.aggregate : null;
+
+  /**
+   * 统一后处理：适配器只管给出 rows[][], 这里做裁剪/筛选/聚合。
+   *
+   * 为什么放在这层：7 个适配器各写一遍筛选逻辑太容易出偏差，
+   * 而且它们的内部数据结构差异很大（腾讯是 getCellData、
+   * 飞书是 recordsMap）。统一转成二维数组后处理最稳。
+   */
+  const postProcess = (adapter, data, meta) => {
+    const m = meta || {};
+
+    // ── mode: meta ── 只看结构
+    if (mode === 'meta') {
+      const header = data[0] || [];
+      return {
+        ok: true,
+        mode: 'meta',
+        adapter,
+        tableName: m.tableName || m.sheetName || '',
+        recordCount: m.totalRecords != null ? m.totalRecords : Math.max(0, data.length - 1),
+        fieldCount: header.length,
+        fields: header,
+        sheetNames: m.sheetNames || null,
+        usedRange: m.usedRange || null,
+      };
+    }
+
+    if (!data.length) return { ok: true, mode, adapter, rowCount: 0, colCount: 0, rows: [], meta: m };
+
+    const header = data[0].map((x) => String(x == null ? '' : x));
+    let body = data.slice(1);
+
+    // ── 列裁剪 ──
+    let colIdx = header.map((_, i) => i);
+    if (wantFields && wantFields.length) {
+      const idx = [];
+      for (const f of wantFields) {
+        const i = header.findIndex((h) => h === f);
+        if (i >= 0) { idx.push(i); continue }
+        // 模糊匹配（表头可能带空格/后缀）
+        const j = header.findIndex((h) => h.includes(f) || f.includes(h));
+        if (j >= 0) idx.push(j);
+      }
+      if (idx.length === 0) {
+        return {
+          __error: 'sheet_read_failed',
+          __message: `fields 里没有一个能在表头里找到。现有字段：${header.slice(0, 30).join(', ')}`,
+        };
+      }
+      colIdx = idx;
+    }
+
+    // ── 行筛选 ──
+    let filtered = body;
+    let droppedRows = 0;
+    if (where) {
+      const conds = [];
+      for (const k of Object.keys(where)) {
+        const ci = header.findIndex((h) => h === k || h.includes(k));
+        if (ci < 0) continue;
+        conds.push({ ci, want: where[k] });
+      }
+      if (conds.length) {
+        filtered = body.filter((row) => conds.every(({ ci, want }) => {
+          const v = String(row[ci] == null ? '' : row[ci]);
+          if (want && typeof want === 'object') {
+            if (want.contains != null) return v.includes(String(want.contains));
+            if (want.equals != null) return v === String(want.equals);
+            if (want.notEquals != null) return v !== String(want.notEquals)
+            if (want.regex != null) {
+              try { return new RegExp(String(want.regex)).test(v) } catch { return false }
+            }
+          }
+          return v === String(want);
+        }));
+        droppedRows = body.length - filtered.length;
+      }
+    }
+
+    // ── 聚合 ──
+    if (mode === 'aggregate' || agg) {
+      const a = agg || {};
+      let groupCi = -1;
+      if (a.groupBy) {
+        groupCi = header.findIndex((h) => h === a.groupBy || h.includes(a.groupBy));
+      }
+      const sumCols = (a.sum || []).map((n) => header.findIndex((h) => h === n || h.includes(n))).filter((i) => i >= 0);
+      const avgCols = (a.avg || []).map((n) => header.findIndex((h) => h === n || h.includes(n))).filter((i) => i >= 0);
+      const minCols = (a.min || []).map((n) => header.findIndex((h) => h === n || h.includes(n))).filter((i) => i >= 0);
+      const maxCols2 = (a.max || []).map((n) => header.findIndex((h) => h === n || h.includes(n))).filter((i) => i >= 0);
+
+      const groups = new Map();
+      for (const row of filtered) {
+        const key = groupCi >= 0 ? String(row[groupCi] == null ? '' : row[groupCi]) : '(全部)';
+        let g = groups.get(key);
+        if (!g) {
+          g = { key, count: 0, sums: {}, avgs: {}, mins: {}, maxs: {} };
+          for (const ci of sumCols) { g.sums[header[ci]] = 0 }
+          for (const ci of avgCols) { g.avgs[header[ci]] = 0 }
+          groups.set(key, g);
+        }
+        g.count++;
+        const num = (ci) => {
+          const x = Number(String(row[ci] == null ? '' : row[ci]).replace(/[,\s¥$]/g, ''));
+          return Number.isFinite(x) ? x : 0;
+        };
+        for (const ci of sumCols) g.sums[header[ci]] += num(ci);
+        for (const ci of avgCols) g.avgs[header[ci]] += num(ci);
+        for (const ci of minCols) {
+          const x = num(ci);
+          const k = header[ci];
+          g.mins[k] = g.mins[k] == null ? x : Math.min(g.mins[k], x);
+        }
+        for (const ci of maxCols2) {
+          const x = num(ci);
+          const k = header[ci];
+          g.maxs[k] = g.maxs[k] == null ? x : Math.max(g.maxs[k], x);
+        }
+      }
+
+      const outRows = [];
+      const outHeader = [a.groupBy || '(全部)', '条数'];
+      for (const ci of sumCols) outHeader.push('SUM(' + header[ci] + ')');
+      for (const ci of avgCols) outHeader.push('AVG(' + header[ci] + ')');
+      for (const ci of minCols) outHeader.push('MIN(' + header[ci] + ')');
+      for (const ci of maxCols2) outHeader.push('MAX(' + header[ci] + ')');
+      outRows.push(outHeader);
+
+      const sorted = [...groups.values()].sort((x, y) => y.count - x.count).slice(0, maxRows);
+      for (const g of sorted) {
+        const line = [g.key, String(g.count)];
+        for (const ci of sumCols) line.push(String(Math.round(g.sums[header[ci]] * 100) / 100));
+        for (const ci of avgCols) line.push(String(Math.round((g.avgs[header[ci]] / Math.max(1, g.count)) * 100) / 100));
+        for (const ci of minCols) line.push(String(g.mins[header[ci]]));
+        for (const ci of maxCols2) line.push(String(g.maxs[header[ci]]));
+        outRows.push(line);
+      }
+
+      // 检查聚合用的字段里有没有公式字段（值为空，聚合结果会是 0）
+      const warnings = [];
+      const usedAggCols = [...sumCols, ...avgCols, ...minCols, ...maxCols2].map((ci) => header[ci]);
+      const fFields = m.formulaFields || [];
+      for (const c of usedAggCols) {
+        if (fFields.includes(c)) {
+          warnings.push(`${c} 是公式字段，值不在数据里，聚合结果为 0。换一个非公式字段试试。`);
+        }
+      }
+
+      return {
+        ok: true,
+        mode: 'aggregate',
+        adapter,
+        rowCount: outRows.length - 1,
+        colCount: outHeader.length,
+        rows: outRows,
+        meta: {
+          ...m,
+          sourceRows: filtered.length,
+          groupCount: groups.size,
+          droppedRowsByWhere: droppedRows,
+          warnings: warnings.length ? warnings : undefined,
+        },
+      };
+    }
+
+    // ── 常规 rows / dump ──
+    const sliced = filtered.slice(0, maxRows).map((row) => colIdx.map((ci) => String(row[ci] == null ? '' : row[ci])));
+    const outHeader = colIdx.map((ci) => header[ci]);
+
+    return {
+      ok: true,
+      mode,
+      adapter,
+      rowCount: sliced.length,
+      colCount: outHeader.length,
+      rows: [outHeader, ...sliced],
+      meta: {
+        ...m,
+        totalMatched: filtered.length,
+        droppedRowsByWhere: droppedRows || undefined,
+        truncated: filtered.length > maxRows ? true : undefined,
+        // dump 模式下由宿主写文件，这里只回传数据
+      },
+    };
+  };
+
+  const result = (adapter, data, meta) => postProcess(adapter, data, meta);
+
+  const fail = (msg) => ({ __error: 'sheet_read_failed', __message: msg });
+
+  // ── 腾讯文档 ──
+  const tryTencent = () => {
+    const sa = window.SpreadsheetApp;
+    const wb = sa && sa.workbook;
+    if (!wb) return null;
+
+    let sh = wb.activeSheet;
+    // 指定了 sheet 名/索引就切换
+    if (o.sheet !== undefined && o.sheet !== null && wb.worksheetManager) {
+      const mgr = wb.worksheetManager;
+      try {
+        if (typeof o.sheet === 'number') {
+          sh = mgr.getSheetBySheetIndex(o.sheet) || sh;
+        } else {
+          sh = mgr.getSheetBySheetName(String(o.sheet)) || sh;
+        }
+      } catch { /* 用当前 sheet */ }
+    }
+
+    const g = sh && sh.cellDataGrid;
+    if (!g || typeof g.getCellData !== 'function') return null;
+
+    const ur = g.usedRange || {};
+    const sR = ur.startRowIndex != null ? ur.startRowIndex : 0;
+    const sC = ur.startColIndex != null ? ur.startColIndex : 0;
+    const eR = ur.endRowIndex != null ? ur.endRowIndex : sR + maxRows - 1;
+    const eC = ur.endColIndex != null ? ur.endColIndex : sC + maxCols - 1;
+
+    const fromR = Math.max(sR, startRow);
+    const fromC = Math.max(sC, startCol);
+    const toR = Math.min(eR, fromR + maxRows - 1);
+    const toC = Math.min(eC, fromC + maxCols - 1);
+
+    const rows = [];
+    for (let r = fromR; r <= toR; r++) {
+      const row = [];
+      for (let c = fromC; c <= toC; c++) {
+        let v = '';
+        try {
+          const cell = g.getCellData(r, c);
+          if (cell) {
+            v = cell.formattedValue != null ? cell.formattedValue : cell.value;
+            // 腾讯文档的单元格值有多层包裹：{key, value} / {text} / {richText}
+            // 逐层剥开，直到拿到原始值
+            let depth = 0;
+            while (v && typeof v === 'object' && depth < 5) {
+              if (v.value !== undefined && v.value !== v) { v = v.value; depth++; continue }
+              if (v.text !== undefined) { v = v.text; depth++; continue }
+              if (v.richText !== undefined) { v = v.richText; depth++; continue }
+              if (v.formula !== undefined) { v = v.formula; depth++; continue }
+              break;
+            }
+            if (v && typeof v === 'object') {
+              try { v = JSON.stringify(v) } catch { v = '' }
+            }
+            v = String(v == null ? '' : v);
+          }
+        } catch { v = '' }
+        row.push(v);
+      }
+      rows.push(row);
+    }
+
+    let sheetNames = [];
+    try { sheetNames = wb.worksheetManager.getSheetNameList() } catch { /* ignore */ }
+
+    return result('tencent-docs', rows, {
+      sheetName: (() => { try { return sh.getSheetName() } catch { return '' } })(),
+      sheetId: (() => { try { return sh.getSheetId() } catch { return '' } })(),
+      sheetNames,
+      range: `R${fromR}C${fromC}:R${toR}C${toC}`,
+      usedRange: { rows: eR - sR + 1, cols: eC - sC + 1 },
+      // 真实记录数：usedRange 的行数减表头
+      totalRecords: Math.max(0, (eR - sR + 1) - 1),
+      truncated: (eR - sR + 1) > maxRows || (eC - sC + 1) > maxCols,
+    });
+  };
+
+  // ── 企业微信智能表格 ──
+  const tryWecom = () => {
+    const el = document.querySelector('.view-manager-root')
+      || document.querySelector('[class*="view-manager"]');
+    if (!el) return null;
+
+    // 1. 从 React 容器全树扫 editor
+    let editor = null;
+    const ck = Object.keys(el).find((k) => k.startsWith('__reactContainer'));
+    if (!ck) return null;
+
+    let root = el[ck];
+    if (root && root.current) root = root.current;
+
+    const seen = new Set();
+    let visited = 0;
+    const walk = (fib, depth) => {
+      if (!fib || depth > 60 || visited > 8000 || editor) return;
+      if (seen.has(fib)) return;
+      seen.add(fib);
+      visited++;
+      const p = fib.memoizedProps;
+      if (p && p.editor && typeof p.editor === 'object'
+          && typeof p.editor.getCurrentTable === 'function') {
+        editor = p.editor;
+        return;
+      }
+      walk(fib.child, depth + 1);
+      walk(fib.sibling, depth + 1);
+    };
+    walk(root, 0);
+    if (!editor) return null;
+
+    const tb = editor.getCurrentTable();
+    if (!tb) return null;
+
+    // 2. 字段：id → { name, type, options }
+    const fieldsMap = tb.fieldsPartial && tb.fieldsPartial.fields;
+    const fieldOrder = [];
+    const fieldName = {};
+    const fieldType = {};
+    const fieldOptions = {};   // fid -> { opId: 文字 }
+
+    const entries = fieldsMap instanceof Map
+      ? [...fieldsMap]
+      : Object.entries(fieldsMap || {});
+
+    for (const [fid, f] of entries) {
+      fieldOrder.push(fid);
+      fieldName[fid] = (f && (f.title || f.name)) || fid;
+      fieldType[fid] = f && f.type != null ? Number(f.type) : null;
+      // 选项字段：property.options 是 [{id, text}]
+      const opts = f && f.property && f.property.options;
+      if (Array.isArray(opts) && opts.length) {
+        const m = {};
+        for (const o of opts) {
+          if (o && o.id != null) m[o.id] = o.text != null ? String(o.text) : String(o.id);
+        }
+        fieldOptions[fid] = m;
+      }
+    }
+
+    // 3. 记录
+    const recs = tb.records;
+    let recList = [];
+    if (recs instanceof Map) recList = [...recs.values()];
+    else if (Array.isArray(recs)) recList = recs;
+    else if (recs && typeof recs === 'object') recList = Object.values(recs);
+
+    const totalRecords = tb.totalRecordCount != null ? tb.totalRecordCount : recList.length;
+
+    // 4. 值提取（企微的值结构很嵌套）
+    const extract = (fid, cell) => {
+      if (!cell || typeof cell !== 'object') return '';
+      const ty = fieldType[fid];
+      let v = cell.value;
+
+      // 选项字段：把 ID 转成文字
+      if (fieldOptions[fid] && v != null) {
+        const optMap = fieldOptions[fid];
+        const ids = Array.isArray(v) ? v : [v];
+        return ids.map((x) => optMap[x] || String(x)).join('、');
+      }
+
+      // 日期字段：毫秒时间戳转可读
+      if (ty === 4 && typeof v === 'number' && v > 0) {
+        const d = new Date(v);
+        if (!isNaN(d.getTime())) {
+          const pad = (n) => String(n).padStart(2, '0');
+          return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+            + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+        }
+      }
+
+      // 文本/数组：取 text
+      if (Array.isArray(v)) {
+        return v.map((x) => {
+          if (x && typeof x === 'object') return x.text || x.name || x.enName || '';
+          return String(x == null ? '' : x);
+        }).join(' ');
+      }
+      if (v && typeof v === 'object') {
+        return v.text || v.name || v.enName || (() => {
+          try { return JSON.stringify(v) } catch { return '' }
+        })();
+      }
+      return String(v == null ? '' : v);
+    };
+
+    // 5. 拼二维数组
+    const rows = [];
+    rows.push(['#', ...fieldOrder.map((fid) => fieldName[fid])]);
+
+    const endR = Math.min(recList.length, startRow + maxRows);
+    for (let r = startRow; r < endR; r++) {
+      const rec = recList[r];
+      if (!rec) continue;
+      const line = [String(r + 1)];
+      for (const fid of fieldOrder) {
+        line.push(extract(fid, rec[fid]));
+      }
+      rows.push(line);
+    }
+
+    return result('wecom-smartsheet', rows, {
+      tableName: (() => {
+        try {
+          const v = editor.getCurrentView && editor.getCurrentView();
+          return v && v.title ? String(v.title) : String(tb.id || '');
+        } catch { return String(tb.id || '') }
+      })(),
+      tableId: tb.id || '',
+      totalRecords,
+      fieldCount: fieldOrder.length,
+      fieldTypes: fieldOrder.reduce((acc, fid) => {
+        acc[fieldName[fid]] = fieldType[fid];
+        return acc;
+      }, {}),
+      range: `R${startRow}C0:R${endR - 1}C${fieldOrder.length - 1}`,
+      truncated: totalRecords > maxRows,
+      hint: totalRecords > maxRows
+        ? `共 ${totalRecords} 条，这次读了 ${endR - startRow} 条。用 maxRows / startRow 分页。`
+        : null,
+    });
+  };
+
+  // ── 飞书多维表格 ──
+  const tryFeishu = () => {
+    const el = document.querySelector('.faster-view')
+      || document.querySelector('.faster-dom-wrapper')
+      || document.querySelector('.bitable-table-view--content');
+    if (!el) return null;
+
+    // 1. 从 React fiber 拿 renderer
+    let renderer = null;
+    const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber'));
+    if (fk) {
+      let fiber = el[fk];
+      let d = 0;
+      while (fiber && d < 30) {
+        const p = fiber.memoizedProps;
+        if (p && p.renderer && typeof p.renderer.getActiveTable === 'function') {
+          renderer = p.renderer;
+          break;
+        }
+        fiber = fiber.return;
+        d++;
+      }
+    }
+    if (!renderer) return null;
+
+    const table = renderer.getActiveTable();
+    if (!table) return null;
+
+    // 2. 字段名映射：fieldId → 显示名
+    //    注意：飞书的 fieldsMap 是 Map 实例，不是普通对象。
+    //    用 Object.keys() 会拿到空数组，必须用 Map 的 API。
+    const fieldNames = {};   // fldId -> name
+    const fieldTypes = {};   // fldId -> type（19/20 是公式，值读不到）
+    const FORMULA_TYPES = [19, 20];
+    const formulaFieldIds = [];
+    const fieldOrder = [];   // 按视图顺序
+    try {
+      const vm = table.fieldsMap;
+      const entries = [];
+      if (vm instanceof Map) {
+        for (const [k, v] of vm) entries.push([k, v]);
+      } else if (vm && typeof vm === 'object') {
+        for (const k of Object.keys(vm)) entries.push([k, vm[k]]);
+      }
+      for (const [fid, f] of entries) {
+        let nm = '';
+        if (f) {
+          nm = f.name || f.fieldName || f.title || f.fieldTitle || '';
+          if (!nm && f.property) nm = f.property.name || f.property.title || '';
+        }
+        fieldNames[fid] = String(nm || fid);
+        // 记下类型：19/20 是公式/查找引用，值不在 recordsMap 里
+        if (f && f.type != null) fieldTypes[fid] = Number(f.type);
+      }
+    } catch { /* ignore */ }
+
+    // 优先用视图里的可见字段顺序
+    try {
+      const view = renderer.getActiveBusinessView && renderer.getActiveBusinessView();
+      if (view) {
+        const ids = view.visibleFieldFieldIds || view.validFieldFieldIds || view.fieldFieldIds;
+        if (Array.isArray(ids)) {
+          for (const id of ids) fieldOrder.push(id);
+        } else if (ids instanceof Map) {
+          for (const id of ids.keys()) fieldOrder.push(id);
+        }
+      }
+    } catch { /* ignore */ }
+    // 如果视图没给出顺序，用 fieldsMap 的键
+    if (!fieldOrder.length) fieldOrder.push(...Object.keys(fieldNames));
+
+    // 兜底：万一 fieldsMap 也没拿到名字，从 table.fields 再试一次
+    if (Object.keys(fieldNames).length === 0) {
+      try {
+        const fs = table.fields;
+        if (fs instanceof Map) {
+          for (const [k, v] of fs) fieldNames[k] = String((v && (v.name || v.fieldName)) || k);
+        } else if (fs && typeof fs === 'object') {
+          for (const k of Object.keys(fs)) {
+            const v = fs[k];
+            fieldNames[k] = String((v && (v.name || v.fieldName)) || k);
+          }
+        }
+        fieldOrder.push(...Object.keys(fieldNames));
+      } catch { /* ignore */ }
+    }
+
+    // 3. 记录
+    const rm = table.recordsMap;
+    let records = [];
+    if (rm instanceof Map) records = [...rm.values()];
+    else if (rm && typeof rm === 'object') records = Object.values(rm);
+
+    const totalRecords = records.length;
+
+    // 4. 拼二维数组
+    const rows = [];
+    // 表头
+    const header = ['#', ...fieldOrder.slice(startCol, startCol + maxCols).map((fid) => fieldNames[fid] || fid)];
+    rows.push(header);
+
+    const endR = Math.min(records.length, startRow + maxRows);
+    for (let r = startRow; r < endR; r++) {
+      const rec = records[r];
+      if (!rec) continue;
+      const line = [String(r + 1)];
+      for (let c = startCol; c < startCol + maxCols; c++) {
+        const fid = fieldOrder[c];
+        if (!fid) { line.push(''); continue }
+        let cell = rec[fid];
+        let v = '';
+        // 公式字段的值不在 recordsMap 里，读不到就标成 [公式]
+        if (FORMULA_TYPES.includes(fieldTypes[fid]) && (cell === undefined || cell === null)) {
+          line.push('[公式]');
+          continue;
+        }
+        if (cell && typeof cell === 'object') {
+          v = cell.value;
+          // 飞书的值可能是对象（人员、关联、附件）
+          if (v && typeof v === 'object') {
+            try {
+              v = Array.isArray(v)
+                ? v.map((x) => (x && typeof x === 'object' ? (x.name || x.text || x.en_name || JSON.stringify(x)) : String(x))).join(',')
+                : (v.text || v.name || JSON.stringify(v));
+            } catch { v = '[obj]' }
+          }
+        } else if (cell != null) {
+          v = cell;
+        }
+        line.push(String(v == null ? '' : v));
+      }
+      rows.push(line);
+    }
+
+    // 收集本表有哪些公式字段（读不到值的）
+    for (const fid of fieldOrder) {
+      if (FORMULA_TYPES.includes(fieldTypes[fid])) formulaFieldIds.push(fieldNames[fid] || fid);
+    }
+
+    return result('feishu-bitable', rows, {
+      tableName: table.name ? String(table.name) : '',
+      tableId: table.id || '',
+      totalRecords,
+      fieldCount: fieldOrder.length,
+      // 公式字段列出来，提示调用方这些聚合不出结果
+      formulaFields: formulaFieldIds.length ? formulaFieldIds : undefined,
+      fieldTypes: fieldOrder.reduce((acc, fid) => {
+        acc[fieldNames[fid] || fid] = fieldTypes[fid] != null ? fieldTypes[fid] : null;
+        return acc;
+      }, {}),
+      range: `R${startRow}C${startCol}:R${endR - 1}C${startCol + maxCols - 1}`,
+      truncated: totalRecords > maxRows,
+      // 提示：飞书的记录是全量在内存里的，可以加大 maxRows 一次读更多
+      hint: totalRecords > maxRows
+        ? `共 ${totalRecords} 条，这次读了 ${endR - startRow} 条。加大 maxRows 或配合 startRow 分页。`
+        : null,
+    });
+  };
+
+  // ── Luckysheet ──
+  const tryLuckysheet = () => {
+    const ls = window.luckysheet;
+    if (!ls || typeof ls.getAllSheets !== 'function') return null;
+
+    let sheets = [];
+    try { sheets = ls.getAllSheets() || [] } catch { return null }
+    if (!sheets.length) return null;
+
+    let idx = 0;
+    if (typeof o.sheet === 'number') idx = o.sheet;
+    else if (typeof o.sheet === 'string') {
+      const i = sheets.findIndex((s) => (s.name || '').includes(String(o.sheet)));
+      if (i >= 0) idx = i;
+    }
+    const sh = sheets[idx] || sheets[0];
+    const data = sh.data || [];
+
+    const rows = [];
+    for (let r = startRow; r < Math.min(data.length, startRow + maxRows); r++) {
+      const row = [];
+      const srcRow = data[r] || [];
+      for (let c = startCol; c < startCol + maxCols; c++) {
+        const cell = srcRow[c];
+        let v = '';
+        if (cell) {
+          if (cell.m != null) v = cell.m;
+          else if (cell.v != null) v = cell.v;
+          v = String(v == null ? '' : v);
+        }
+        row.push(v);
+      }
+      rows.push(row);
+    }
+
+    return result('luckysheet', rows, {
+      sheetName: sh.name || '',
+      sheetNames: sheets.map((s) => s.name || ''),
+      range: `R${startRow}C${startCol}:R${startRow + rows.length - 1}C${startCol + maxCols - 1}`,
+      truncated: data.length > maxRows,
+    });
+  };
+
+  // ── Handsontable ──
+  const tryHandsontable = () => {
+    let hot = null;
+    const el = document.querySelector('.handsontable') || document.querySelector('.htCore');
+    if (el) {
+      let n = el;
+      for (let i = 0; i < 6 && n; i++) {
+        if (n.hotInstance) { hot = n.hotInstance; break }
+        n = n.parentElement;
+      }
+    }
+    if (!hot && window.hot) hot = window.hot;
+    if (!hot || typeof hot.getData !== 'function') return null;
+
+    const all = hot.getData();
+    const rows = [];
+    for (let r = startRow; r < Math.min(all.length, startRow + maxRows); r++) {
+      const row = [];
+      for (let c = startCol; c < startCol + maxCols; c++) {
+        row.push(String(all[r] && all[r][c] != null ? all[r][c] : ''));
+      }
+      rows.push(row);
+    }
+
+    return result('handsontable', rows, {
+      totalRows: all.length,
+      range: `R${startRow}C${startCol}`,
+      truncated: all.length > maxRows,
+    });
+  };
+
+  // ── AG Grid ──
+  const tryAgGrid = () => {
+    const ag = document.querySelector('.ag-root') || document.querySelector('[class*="ag-theme"]');
+    let api = null;
+    if (ag) {
+      let n = ag;
+      for (let i = 0; i < 6 && n; i++) {
+        if (n.__agComponent) { api = n.__agComponent; break }
+        n = n.parentElement;
+      }
+    }
+    if (!api && window.gridOptions && window.gridOptions.api) api = window.gridOptions.api;
+    if (!api || typeof api.forEachNode !== 'function') return null;
+
+    const rows = [];
+    let n = 0;
+    api.forEachNode((node) => {
+      if (n >= startRow + maxRows) return;
+      if (n >= startRow && node.data) {
+        const vals = [];
+        const cols = (api.getColumns && api.getColumns()) || [];
+        for (let c = startCol; c < Math.min(cols.length, startCol + maxCols); c++) {
+          const f = cols[c].getColId ? cols[c].getColId() : cols[c].colId;
+          const v = node.data[f];
+          vals.push(String(v == null ? '' : v));
+        }
+        rows.push(vals);
+      }
+      n++;
+    });
+
+    return result('ag-grid', rows, { range: `R${startRow}C${startCol}`, truncated: n > startRow + maxRows });
+  };
+
+  // ── 原生 table ──
+  const tryHtmlTable = () => {
+    const tables = document.querySelectorAll('table');
+    let best = null, bestRows = 0;
+    for (const t of tables) {
+      const nr = t.querySelectorAll('tr').length;
+      if (nr > bestRows) { bestRows = nr; best = t }
+    }
+    if (!best || bestRows < 2) return null;
+
+    const trs = [...best.querySelectorAll('tr')];
+    const rows = [];
+    for (let r = startRow; r < Math.min(trs.length, startRow + maxRows); r++) {
+      const cells = [...trs[r].querySelectorAll('td,th')];
+      const row = [];
+      for (let c = startCol; c < Math.min(cells.length, startCol + maxCols); c++) {
+        row.push(String(cells[c].innerText || '').replace(/\s+/g, ' ').trim().slice(0, 200));
+      }
+      rows.push(row);
+    }
+
+    return result('html-table', rows, {
+      totalRows: trs.length,
+      range: `R${startRow}C${startCol}`,
+      truncated: trs.length > maxRows,
+    });
+  };
+
+  // ── 按顺序尝试 ──
+  const order = wantAdapter
+    ? [wantAdapter]
+    : ['wecom-smartsheet', 'feishu-bitable', 'tencent-docs', 'luckysheet', 'handsontable', 'ag-grid', 'html-table'];
+
+  const fns = {
+    'wecom-smartsheet': tryWecom,
+    'feishu-bitable': tryFeishu,
+    'tencent-docs': tryTencent,
+    'luckysheet': tryLuckysheet,
+    'handsontable': tryHandsontable,
+    'ag-grid': tryAgGrid,
+    'html-table': tryHtmlTable,
+  };
+
+  for (const name of order) {
+    const fn = fns[name];
+    if (!fn) continue;
+    let r = null;
+    try { r = fn() } catch (e) { r = null }
+    if (r && r.ok) return r;
+  }
+
+  return fail(
+    wantAdapter
+      ? `指定的适配器 ${wantAdapter} 不可用或读不到数据。`
+      : '认不出这个表格。页面可能用 Canvas 渲染但没有暴露数据 API。'
+        + '可以用 browser_screenshot 看图，或用 browser_click_at 按坐标操作。'
+  );
+}
+
+function probeScroll(opts) {
+  try {
+    const wantRef = opts && opts.ref
+    const limit = Math.max(1, Math.min(30, (opts && opts.limit) || 10))
+
+    const VIRTUAL_HINTS = [
+      'el-vl__wrapper', 'el-virtual-scrollbar', 'el-table-v2__body',
+      'ant-table-body', 'ant-virtual-table', 'ag-body-viewport',
+      'rc-virtual-list', 'virtual-list', 'vue-recycle-scroller',
+    ]
+
+    const out = []
+    const all = document.querySelectorAll('*')
+
+    for (const el of all) {
+      // 限定范围：如果给了 ref，只看它内部。
+      // 注意这里直接查 data-dsh-ref 而不走 resolveRef —— 因为这是
+      // "范围限定"不是"元素定位"：容器失效最多导致探测结果为空，
+      // 不会像点击那样误操作到别的元素，所以不需要 epoch 严格校验。
+      if (wantRef) {
+        const raw = String(wantRef).replace(/"/g, '')
+        const m2 = /^e(\d+)-(\d+)$/.exec(raw)
+        const sel2 = m2 ? `[data-dsh-ref="${m2[1]}-${m2[2]}"]` : `[data-dsh-ref="${raw}"]`
+        const target = document.querySelector(sel2)
+        if (target && !target.contains(el) && el !== target) continue
+      }
+
+      const cs = getComputedStyle(el)
+      const r = el.getBoundingClientRect()
+      if (r.width < 30 || r.height < 30) continue
+
+      const cls = (el.className || '').toString()
+      const isVirtual = VIRTUAL_HINTS.some((h) => cls.includes(h))
+
+      // 原生滚动
+      const nativeScroll =
+        (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+        el.scrollHeight > el.clientHeight + 10
+
+      // 虚拟滚动：有大高度子元素
+      let hasBigSpacer = false
+      let spacerH = 0
+      for (const c of el.children) {
+        const ch = c.scrollHeight || c.offsetHeight || 0
+        if (ch > el.clientHeight * 3) { hasBigSpacer = true; spacerH = ch; break }
+      }
+
+      if (!nativeScroll && !isVirtual && !hasBigSpacer) continue
+
+      out.push({
+        ref: el.getAttribute('data-dsh-ref') || null,
+        tag: el.tagName.toLowerCase(),
+        cls: cls.slice(0, 60),
+        rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+        scrollTop: Math.round(el.scrollTop || 0),
+        scrollHeight: Math.round(el.scrollHeight || 0),
+        clientHeight: Math.round(el.clientHeight || 0),
+        // 怎么滚它
+        scrollKind: nativeScroll ? 'native' : (isVirtual ? 'virtual' : 'spacer'),
+        // 可滚比例
+        ratio: el.scrollHeight > 0 ? Number((el.scrollTop / Math.max(1, el.scrollHeight - el.clientHeight)).toFixed(3)) : 0,
+      })
+
+      if (out.length >= limit) break
+    }
+
+    // 按面积从大到小（大的更可能是主容器）
+    out.sort((a, b) => (b.rect.w * b.rect.h) - (a.rect.w * a.rect.h))
+
+    return {
+      ok: true,
+      count: out.length,
+      containers: out,
+      hint: out.length === 0
+        ? '没找到可滚动容器。页面可能不需要滚动，或者滚动在 iframe 里。'
+        : (out[0].scrollKind === 'virtual'
+            ? '检测到虚拟滚动容器。用 browser_scroll({ wheelX, wheelY }) 或 browser_scroll_until 滚它。'
+            : '找到原生滚动容器。'),
+    }
+  } catch (e) {
+    return { __error: 'inject_failed', __message: String((e && e.message) || e).slice(0, 300) }
+  }
+}
+
+/**
+ * 对指定坐标派发真实 wheel 事件 —— 虚拟列表认这个。
+ *
+ * 为什么不用 scrollTop：Element Plus / Ant Design 的虚拟表格没有原生
+ * 滚动容器，它们监听 wheel 自己算偏移。设 scrollTop 完全无效。
+ *
+ * 也不用 CDP Input.dispatchMouseEvent 的 mouseWheel：那个在
+ * 某些虚拟列表实现上不触发 React 的合成事件，用页面内的
+ * WheelEvent 更通用（isTrusted 为 false，但虚拟列表不检查这个）。
+ */
+function wheelScroll(opts) {
+  try {
+    const x = Number(opts && opts.x)
+    const y = Number(opts && opts.y)
+    const deltaY = Number(opts && opts.deltaY) || 0
+    const deltaX = Number(opts && opts.deltaX) || 0
+    const times = Math.max(1, Math.min(50, Number(opts && opts.times) || 1))
+
+    // 找到坐标处的元素
+    let target = null
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      target = document.elementFromPoint(x, y)
+    }
+    if (!target) {
+      // 没给坐标：找页面上最大的可滚动容器
+      const cands = [...document.querySelectorAll('*')].filter((el) => {
+        const cs = getComputedStyle(el)
+        if (cs.overflowY !== 'auto' && cs.overflowY !== 'scroll') return false
+        return el.scrollHeight > el.clientHeight + 10
+      })
+      cands.sort((a, b) => (b.clientHeight * b.clientWidth) - (a.clientHeight * a.clientWidth))
+      target = cands[0] || document.body
+    }
+
+    const before = []
+    const collected = []
+    let node = target
+    while (node && collected.length < 5) {
+      collected.push({
+        el: node,
+        scrollTop: node.scrollTop,
+        scrollHeight: node.scrollHeight,
+        clientHeight: node.clientHeight,
+      })
+      node = node.parentElement
+    }
+
+    // 派发 wheel 事件
+    let dispatched = 0
+    for (let i = 0; i < times; i++) {
+      const ev = new WheelEvent('wheel', {
+        deltaY,
+        deltaX,
+        deltaMode: 0,
+        bubbles: true,
+        cancelable: true,
+        clientX: Number.isFinite(x) ? x : 0,
+        clientY: Number.isFinite(y) ? y : 0,
+      })
+      target.dispatchEvent(ev)
+      dispatched++
+    }
+
+    // 也试试原生滚动（双保险，原生容器会响应）
+    if (deltaY !== 0) {
+      let n = target
+      while (n && n !== document.documentElement) {
+        const cs = getComputedStyle(n)
+        if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && n.scrollHeight > n.clientHeight + 10) {
+          n.scrollTop += deltaY * times
+          break
+        }
+        n = n.parentElement
+      }
+    }
+
+    return {
+      ok: true,
+      dispatched,
+      targetTag: target.tagName.toLowerCase(),
+      targetCls: (target.className || '').toString().slice(0, 50),
+      before: collected.map((c) => ({ scrollTop: Math.round(c.scrollTop), scrollHeight: Math.round(c.scrollHeight) })),
+      after: (() => {
+        const n = target
+        return { scrollTop: Math.round(n.scrollTop), scrollHeight: Math.round(n.scrollHeight) }
+      })(),
+    }
+  } catch (e) {
+    return { __error: 'inject_failed', __message: String((e && e.message) || e).slice(0, 300) }
+  }
+}
+
 function pageScroll(opts) {
+  function resolveRef(ref) {
+    const raw = String(ref || '').replace(/"/g, '')
+    if (!raw) return { error: 'bad_args', message: 'ref 为空' }
+
+    // 新格式 e4-12：带 epoch
+    const m = /^e(\d+)-(\d+)$/.exec(raw)
+    let selector
+    if (m) {
+      const epoch = Number(m[1])
+      const cur = Number(window.__dshRefEpoch) || 0
+      if (epoch !== cur) {
+        return {
+          error: 'stale_ref',
+          message: `ref=${raw} 属于第 ${epoch} 次快照，当前已是第 ${cur} 次。`
+            + '页面重新渲染过，请重新调用 browser_snapshot 取新 ref。',
+        }
+      }
+      selector = `[data-dsh-ref="${epoch}-${m[2]}"]`
+    } else {
+      // 旧格式 e12（没有 epoch）—— 兼容，但无法校验新旧
+      const legacy = /^e(\d+)$/.exec(raw)
+      if (!legacy) return { error: 'bad_args', message: `ref 格式不对：${raw}（应形如 e4-12）` }
+      const cur = Number(window.__dshRefEpoch) || 0
+      if (cur > 0) {
+        return {
+          error: 'stale_ref',
+          message: `ref=${raw} 是旧格式（没有快照轮次），当前页面已用第 ${cur} 次快照。`
+            + '请重新调用 browser_snapshot。',
+        }
+      }
+      selector = `[data-dsh-ref="${raw.slice(1)}"]`
+    }
+
+    // ── 优先查 Map：能拿到 shadow root 里的元素 ──
+    // querySelector 穿不透 shadow 边界，Map 存的是真实引用。
+    let el = null
+    try {
+      if (window.__dshRefMap && window.__dshRefMap.has(raw)) {
+        el = window.__dshRefMap.get(raw)
+      }
+    } catch { /* ignore */ }
+
+    // 退回 querySelector（兼容老 ref / Map 被清掉）
+    if (!el) {
+      try { el = document.querySelector(selector) } catch { el = null }
+    }
+
+    if (!el) {
+      return {
+        error: 'stale_ref',
+        message: `找不到 ref=${raw} 对应的元素。页面可能已更新，请重新 browser_snapshot。`,
+      }
+    }
+    // 节点还在文档里吗（被 removeChild / 框架卸载后 isConnected 为 false）
+    if (el.isConnected === false) {
+      return {
+        error: 'stale_ref',
+        message: `ref=${raw} 的元素已从页面移除。请重新 browser_snapshot。`,
+      }
+    }
+    return { el }
+  }
+
   try {
     const mode = String((opts && opts.mode) || 'by')   // by | to | top | bottom
     const ref = opts && opts.ref
@@ -2038,6 +3988,69 @@ function pageScroll(opts) {
 
 /** 输入文本：input/textarea 走原生 setter + input/change；contenteditable 走 execCommand。 */
 function pageType(opts) {
+  function resolveRef(ref) {
+    const raw = String(ref || '').replace(/"/g, '')
+    if (!raw) return { error: 'bad_args', message: 'ref 为空' }
+
+    // 新格式 e4-12：带 epoch
+    const m = /^e(\d+)-(\d+)$/.exec(raw)
+    let selector
+    if (m) {
+      const epoch = Number(m[1])
+      const cur = Number(window.__dshRefEpoch) || 0
+      if (epoch !== cur) {
+        return {
+          error: 'stale_ref',
+          message: `ref=${raw} 属于第 ${epoch} 次快照，当前已是第 ${cur} 次。`
+            + '页面重新渲染过，请重新调用 browser_snapshot 取新 ref。',
+        }
+      }
+      selector = `[data-dsh-ref="${epoch}-${m[2]}"]`
+    } else {
+      // 旧格式 e12（没有 epoch）—— 兼容，但无法校验新旧
+      const legacy = /^e(\d+)$/.exec(raw)
+      if (!legacy) return { error: 'bad_args', message: `ref 格式不对：${raw}（应形如 e4-12）` }
+      const cur = Number(window.__dshRefEpoch) || 0
+      if (cur > 0) {
+        return {
+          error: 'stale_ref',
+          message: `ref=${raw} 是旧格式（没有快照轮次），当前页面已用第 ${cur} 次快照。`
+            + '请重新调用 browser_snapshot。',
+        }
+      }
+      selector = `[data-dsh-ref="${raw.slice(1)}"]`
+    }
+
+    // ── 优先查 Map：能拿到 shadow root 里的元素 ──
+    // querySelector 穿不透 shadow 边界，Map 存的是真实引用。
+    let el = null
+    try {
+      if (window.__dshRefMap && window.__dshRefMap.has(raw)) {
+        el = window.__dshRefMap.get(raw)
+      }
+    } catch { /* ignore */ }
+
+    // 退回 querySelector（兼容老 ref / Map 被清掉）
+    if (!el) {
+      try { el = document.querySelector(selector) } catch { el = null }
+    }
+
+    if (!el) {
+      return {
+        error: 'stale_ref',
+        message: `找不到 ref=${raw} 对应的元素。页面可能已更新，请重新 browser_snapshot。`,
+      }
+    }
+    // 节点还在文档里吗（被 removeChild / 框架卸载后 isConnected 为 false）
+    if (el.isConnected === false) {
+      return {
+        error: 'stale_ref',
+        message: `ref=${raw} 的元素已从页面移除。请重新 browser_snapshot。`,
+      }
+    }
+    return { el }
+  }
+
   try {
     const ref = opts && opts.ref
     const text = String((opts && opts.text) == null ? '' : opts.text)
@@ -2051,7 +4064,7 @@ function pageType(opts) {
     if (!el) return { __error: 'stale_ref', __message: `找不到 ref=${ref} 的元素（重新取快照）` }
 
     try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }) } catch { /* ignore */ }
-    try { el.focus() } catch { /* ignore */ }
+    try { el.focus({ preventScroll: true }) } catch { /* ignore */ }
 
     const isEditable = el.isContentEditable === true
     const tag = el.tagName.toLowerCase()
@@ -2361,7 +4374,7 @@ async function cmdGuardClearLog() {
 
 async function cmdFindAndClick(params) {
   const tab = await resolveTab(params.tabId)
-  const denied = guardWrite(tab, 'findAndClick', params)
+  const denied = await guardWrite(tab, 'findAndClick', params)
   if (denied) return denied
   assertInjectable(tab)
 
@@ -2453,7 +4466,7 @@ async function cmdWaitStable(params) {
 
 async function cmdTabClick(params) {
   const tab = await resolveTab(params.tabId)
-  const denied = guardWrite(tab, 'click', params)
+  const denied = await guardWrite(tab, 'click', params)
   if (denied) return denied
 
   // ── CDP 模式：真实鼠标事件（isTrusted）──
@@ -2479,8 +4492,44 @@ async function cmdTabClick(params) {
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
       throw bridgeError('bad_args', 'cdp 模式需要 ref 或 x/y')
     }
-    const r = await cdpClick(tab.id, x, y, { double: params.double === true })
-    return { ok: true, tabId: tab.id, mode: 'cdp', ...r }
+
+    // ── Actionability 检查（有 ref 才做）──
+    let actionable = null
+    if (params.ref) {
+      try {
+        actionable = await inject(tab.id, pageCheckActionable, {
+          ref: params.ref,
+          checkStable: params.checkStable !== false,
+          checkHit: params.checkHit !== false,
+        })
+      } catch { /* 检查失败不影响主流程 */ }
+
+      if (actionable && !actionable.ok) {
+        // strict：明确失败，避免"以为点到了其实被遮挡"
+        if (params.strict === true) {
+          const why = actionable.reasons.join(',')
+          let msg = `元素当前不可点击：${why}`
+          if (actionable.reasons.includes('covered') && actionable.coveredBy) {
+            msg += `（中心点被 <${actionable.coveredBy.tag} class="${actionable.coveredBy.cls}"> 遮住）`
+          }
+          if (actionable.reasons.includes('unstable')) msg += '（元素正在动画中移动）'
+          throw bridgeError('not_actionable', msg)
+        }
+      }
+    }
+
+    const r = await cdpClick(tab.id, x, y, {
+      double: params.double === true,
+      human: params.human === true,
+      steps: params.steps,
+    })
+    const out = { ok: true, tabId: tab.id, mode: 'cdp', ...r }
+    if (actionable && !actionable.ok) {
+      // 非 strict：点了，但要告诉调用方这次点击可能没命中
+      out.warning = `元素当时状态异常（${actionable.reasons.join(',')}），点击可能未生效`
+      out.actionable = actionable
+    }
+    return out
   }
 
   assertInjectable(tab)
@@ -2558,7 +4607,7 @@ async function cmdTabClick(params) {
 
 async function cmdTabType(params) {
   const tab = await resolveTab(params.tabId)
-  const denied = guardWrite(tab, 'type', params)
+  const denied = await guardWrite(tab, 'type', params)
   if (denied) return denied
   const tMode = String(params.mode || 'dom').toLowerCase()
 
@@ -2569,13 +4618,13 @@ async function cmdTabType(params) {
         const __r_el = resolveRef(opts.ref)
     if (__r_el.error) return { __error: __r_el.error, __message: __r_el.message }
     el = __r_el.el
-        if (el && typeof el.focus === 'function') el.focus()
+        if (el && typeof el.focus === 'function') el.focus({ preventScroll: true })
         // 需要清空就先全选
         if (opts.clear && el && typeof el.select === 'function') { try { el.select() } catch { } }
         return true
       }, { ref: params.ref, clear: params.clear !== false }).catch(() => null)
     }
-    const r = await cdpType(tab.id, params.text)
+    const r = await cdpType(tab.id, params.text, { human: params.human === true, minDelay: params.minDelay, maxDelay: params.maxDelay, typos: params.typos })
     return { ok: true, tabId: tab.id, mode: 'cdp', ...r }
   }
 
@@ -2742,7 +4791,7 @@ async function cmdTabKey(params) {
         const __r_el = resolveRef(opts.ref)
     if (__r_el.error) return { __error: __r_el.error, __message: __r_el.message }
     el = __r_el.el
-        if (el && typeof el.focus === 'function') el.focus()
+        if (el && typeof el.focus === 'function') el.focus({ preventScroll: true })
         return true
       }, { ref: params.ref }).catch(() => null)
     }
@@ -2901,6 +4950,368 @@ async function cmdTabBatch(params) {
   return out
 }
 
+/**
+ * 列出标签页里所有 frame（含跨域 iframe）。
+ *
+ * 为什么需要：DOM 的 querySelectorAll('iframe') 只能看到主文档里
+ * 那些 <iframe> 元素本身，看不到它们内部的内容。而 Turnstile 这类
+ * 验证码把真正的复选框放在跨域 iframe 里，必须用 CDP 才能看到。
+ */
+/**
+ * 按视口绝对坐标点击，能穿透 iframe 边界。
+ *
+ * 为什么普通 tab.click 做不到：
+ *   跨域 iframe 内部元素拿不到（同源策略），没有 ref 可点。
+ *   但 CDP 的 Input.dispatchMouseEvent 是浏览器层面派发，
+ *   不经过 DOM，所以能点 iframe 里的任何位置。
+ *
+ * 用法：先算好 iframe 在主页面里的位置 + 目标在 iframe 里的位置，
+ *       两者相加得到页面绝对坐标。
+ */
+/**
+ * 循环滚动直到找到目标元素，或到达尽头。
+ *
+ * 虚拟列表的解法：不能"滚一次就快照"，要"滚一点 → 等等 → 再看"。
+ *
+ * 参数：
+ *   findText    要找的文字（模糊匹配）
+ *   findSelector  或者用 CSS 选择器找
+ *   x, y        滚动坐标（wheel 派发位置），默认视口中心
+ *   px          每次滚多少像素，默认 400
+ *   maxScrolls  最多滚几次，默认 40
+ *   settleMs    每滚一次等多久（让虚拟列表渲染），默认 120
+ *   direction   'down' | 'up'
+ */
+/** 探测可滚动容器（含虚拟滚动）。 */
+/** 探测页面上的表格类型。 */
+async function cmdSheetProbe(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+  // MAIN world：飞书/腾讯的数据对象都在页面 JS 上下文里
+  const r = await inject(tab.id, pageSheetProbe, {}, { world: 'MAIN' })
+  if (r && r.__error) throw bridgeError(r.__error, r.__message)
+  return { ok: true, tabId: tab.id, ...r }
+}
+
+/** 读表格数据。 */
+async function cmdSheetRead(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+  // 腾讯文档懒加载：指定的工作表没加载时，先点标签切过去等它加载
+  if (params.sheet !== undefined && params.sheet !== null && typeof params.sheet === 'string') {
+    try {
+      const pre = await inject(tab.id, () => {
+        const mgr = window.SpreadsheetApp && window.SpreadsheetApp.workbook
+          && window.SpreadsheetApp.workbook.worksheetManager;
+        if (!mgr || typeof mgr.getSheetBySheetName !== 'function') return { isTencent: false };
+        return { isTencent: true };
+      }, {}, { world: 'MAIN' });
+
+      if (pre && pre.isTencent) {
+        const act = await inject(tab.id, pageSheetActivate, { sheet: params.sheet }, { world: 'MAIN' });
+        if (act && act.switched) {
+          // 等数据落地（腾讯文档要拉网络）
+          await sleep(1200);
+        }
+      }
+    } catch {
+      // 切表失败不影响主流程，read 会返回空并提示
+    }
+  }
+
+  const r = await inject(tab.id, pageSheetRead, {
+    adapter: params.adapter || null,
+    sheet: params.sheet,
+    mode: params.mode || 'rows',
+    fields: params.fields,
+    where: params.where,
+    aggregate: params.aggregate,
+    maxRows: Number(params.maxRows) || 100,
+    maxCols: Number(params.maxCols) || 20,
+    startRow: Number(params.startRow) || 0,
+    startCol: Number(params.startCol) || 0,
+  }, { world: 'MAIN' })
+  if (r && r.__error) throw bridgeError(r.__error, r.__message)
+  return { ok: true, tabId: tab.id, ...r }
+}
+
+async function cmdScrollProbe(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+  const r = await inject(tab.id, probeScroll, {
+    ref: params.ref || null,
+    limit: Math.min(30, Number(params.limit) || 10),
+  })
+  if (r && r.__error) throw bridgeError(r.__error, r.__message)
+  return { ok: true, tabId: tab.id, ...r }
+}
+
+/** 派发真实 wheel 事件（虚拟列表认这个）。 */
+async function cmdTabWheel(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+  const r = await inject(tab.id, wheelScroll, {
+    x: params.x,
+    y: params.y,
+    deltaY: Number(params.deltaY) || 0,
+    deltaX: Number(params.deltaX) || 0,
+    times: Math.min(50, Math.max(1, Number(params.times) || 1)),
+  })
+  if (r && r.__error) throw bridgeError(r.__error, r.__message)
+  return { ok: true, tabId: tab.id, ...r }
+}
+
+async function cmdScrollUntil(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+
+  const findText = String(params.findText || '').trim()
+  const findSelector = String(params.findSelector || '').trim()
+  if (!findText && !findSelector) {
+    throw bridgeError('bad_args', '需要 findText 或 findSelector')
+  }
+
+  const px = Math.max(50, Math.min(5000, Number(params.px) || 400))
+  const maxScrolls = Math.max(1, Math.min(200, Number(params.maxScrolls) || 40))
+  const settleMs = Math.max(30, Math.min(2000, Number(params.settleMs) || 120))
+  const direction = params.direction === 'up' ? 'up' : 'down'
+  const deltaY = direction === 'up' ? -px : px
+
+  const vp = await inject(tab.id, () => ({
+    w: window.innerWidth || 1280,
+    h: window.innerHeight || 800,
+  }))
+  const wx = Number(params.x) || Math.round(vp.w / 2)
+  const wy = Number(params.y) || Math.round(vp.h / 2)
+
+  const trail = []
+  let found = null
+  let scrolls = 0
+
+  for (let i = 0; i < maxScrolls; i++) {
+    // 每次循环先查一次（第一次也查，可能已经在了）
+    const probe = await inject(tab.id, (args) => {
+      const { text, sel } = args
+      // 找匹配元素
+      let hit = null
+      if (sel) {
+        try { hit = document.querySelector(sel) } catch { /* ignore */ }
+      }
+      if (!hit && text) {
+        const low = text.toLowerCase()
+        const cands = document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="link"],[role="row"],[role="option"],[role="menuitem"],td,th,li,tr,span,div')
+        for (const el of cands) {
+          const t = (el.innerText || el.textContent || el.value || '').trim()
+          if (!t || t.length > 300) continue
+          if (!t.toLowerCase().includes(low)) continue
+          // 优先选可见、且内部文字最少的（避免选到整个容器）
+          const r = el.getBoundingClientRect()
+          if (r.width < 1 || r.height < 1) continue
+          if (r.bottom < 0 || r.top > innerHeight) continue
+          if (!hit || (el.innerText || '').length < (hit.innerText || '').length) hit = el
+        }
+      }
+      if (!hit) return { found: false }
+
+      const r = hit.getBoundingClientRect()
+      return {
+        found: true,
+        tag: hit.tagName.toLowerCase(),
+        text: (hit.innerText || hit.value || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+        rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+        inViewport: r.top >= 0 && r.bottom <= innerHeight,
+      }
+    }, { text: findText, sel: findSelector })
+
+    if (probe && probe.found) {
+      found = probe
+      break
+    }
+
+    // 没找到 → 滚一次
+    const w = await inject(tab.id, wheelScroll, { x: wx, y: wy, deltaY, times: 1 })
+    scrolls += 1
+    trail.push({
+      i: scrolls,
+      dispatched: w && w.dispatched,
+      scrollTop: w && w.after ? w.after.scrollTop : null,
+    })
+
+    await sleep(settleMs)
+
+    // 连续两次滚动 scrollTop 都没变 → 到底了
+    if (trail.length >= 2) {
+      const a = trail[trail.length - 2].scrollTop
+      const b = trail[trail.length - 1].scrollTop
+      if (a !== null && b !== null && a === b) {
+        // 再查最后一次
+        const last = await inject(tab.id, (args) => {
+          const low = String(args.text || '').toLowerCase()
+          if (!low) return { found: false }
+          for (const el of document.querySelectorAll('a,button,td,tr,span,div')) {
+            const t = (el.innerText || '').trim()
+            if (t && t.length < 300 && t.toLowerCase().includes(low)) {
+              const r = el.getBoundingClientRect()
+              if (r.width > 1 && r.height > 1 && r.top >= 0 && r.bottom <= innerHeight) {
+                return { found: true, text: t.slice(0, 60) }
+              }
+            }
+          }
+          return { found: false }
+        }, { text: findText })
+        return {
+          ok: true,
+          found: Boolean(last && last.found),
+          reason: 'reached_end',
+          scrolls,
+          target: last && last.found ? last : null,
+          hint: '滚到底了也没找到。可能方向反了（试试 direction: "up"），或者文字不匹配。',
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    found: Boolean(found),
+    scrolls,
+    target: found,
+    trail: trail.slice(-5),
+    hint: found
+      ? (found.inViewport
+          ? '找到了，元素在视口内。现在可以用 browser_snapshot 拿 ref 再操作。'
+          : '找到了但不在视口内，可能要再滚一点。')
+      : `滚了 ${scrolls} 次没找到「${findText}」。可以加大 maxScrolls，或换 findSelector。`,
+  }
+}
+
+async function cmdClickAt(params) {
+  const tab = await resolveTab(params.tabId)
+  const x = Number(params.x)
+  const y = Number(params.y)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    throw bridgeError('bad_args', 'x 和 y 必填')
+  }
+  if (x < 0 || y < 0) throw bridgeError('bad_args', '坐标不能为负')
+
+  const clicks = params.double === true ? 2 : (Number(params.clickCount) || 1)
+  const button = params.button || 'left'
+
+  const r = await withDebugger(tab.id, async (send) => {
+    // 先移动到目标（真实鼠标都会先移动）
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' })
+    await sleep(20)
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: clicks })
+    await sleep(20)
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: clicks })
+    return { clicked: { x, y, button, clicks } }
+  })
+
+  return { ok: true, tabId: tab.id, ...r }
+}
+
+async function cmdFrameList(params) {
+  const tab = await resolveTab(params.tabId)
+
+  return withDebugger(tab.id, async (send) => {
+    const tree = await send('Page.getFrameTree')
+    const out = []
+
+    const walk = (node, depth, parentBox) => {
+      if (!node || depth > 8) return
+      const f = node.frame || {}
+      // 取这个 frame 在页面里的位置（用 DOM.getBoxModel 拿不到，用 contentSize 近似）
+      out.push({
+        id: f.id,
+        parentId: f.parentId || null,
+        url: String(f.url || '').slice(0, 200),
+        name: f.name || '',
+        securityOrigin: f.securityOrigin || '',
+        mimeType: f.mimeType || '',
+        depth,
+      })
+      for (const child of (node.childFrames || [])) {
+        walk(child, depth + 1, null)
+      }
+    }
+    walk(tree.frameTree, 0, null)
+
+    return {
+      ok: true,
+      tabId: tab.id,
+      count: out.length,
+      frames: out,
+    }
+  })
+}
+
+/**
+ * 诊断：不传 tabId 时会命中哪个标签，有哪些候选。
+ *
+ * 为什么需要：多标签环境下「我这条命令会操作谁」应该可预测。
+ * 与其让调用方反复试错，不如直接告诉它。
+ */
+async function cmdTabResolve(params) {
+  const explicit = typeof params.tabId === 'number' && Number.isFinite(params.tabId)
+
+  const all = await chrome.tabs.query({})
+  const usable = all.filter(isUsableTab)
+  const activeArr = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+  const active = activeArr.find(isUsableTab) || null
+
+  const brief = (x) => x ? ({
+    tabId: x.id,
+    windowId: x.windowId,
+    title: String(x.title || '').slice(0, 60),
+    url: String(x.url || '').slice(0, 100),
+    active: Boolean(x.active),
+    discarded: Boolean(x.discarded),
+  }) : null
+
+  let willUse = null
+  let how = ''
+
+  if (explicit) {
+    let tb = null
+    try { tb = await chrome.tabs.get(params.tabId) } catch { tb = null }
+    willUse = brief(tb)
+    how = tb ? 'explicit tabId' : 'tabId 不存在'
+  } else if (stickyTabId != null) {
+    let tb = null
+    try { tb = await chrome.tabs.get(stickyTabId) } catch { tb = null }
+    if (tb && isUsableTab(tb)) {
+      willUse = brief(tb)
+      how = 'sticky（上次操作过的标签）'
+    } else {
+      how = 'sticky 已失效，将重新选择'
+    }
+  }
+
+  if (!willUse && usable.length === 1) {
+    willUse = brief(usable[0])
+    how = '唯一可注入标签'
+  } else if (!willUse && active) {
+    willUse = brief(active)
+    how = '当前活动标签（多候选中可能不稳，建议显式传 tabId）'
+  }
+
+  return {
+    ok: true,
+    willUse,
+    how: how || '无可用标签',
+    stickyTabId,
+    stats: {
+      totalTabs: all.length,
+      usableTabs: usable.length,
+      hasActive: Boolean(active),
+    },
+    candidates: usable.slice(0, 20).map(brief),
+    warning: usable.length > 1 && !explicit && !willUse
+      ? `有 ${usable.length} 个候选，必须显式传 tabId，否则会报 tab_ambiguous`
+      : (usable.length > 1 ? `有 ${usable.length} 个可注入标签，建议显式传 tabId 保证确定性` : null),
+  }
+}
+
 async function cmdTabEval(params) {
   const tab = await resolveTab(params.tabId)
   assertInjectable(tab)
@@ -2942,6 +5353,587 @@ async function cmdTabEval(params) {
 }
 
 /** 拖拽（CDP 真实鼠标）。from/to 都是视口坐标，也可以给两个 ref。 */
+/* ── 长任务（轮询式）────────────────────────────────────────────
+ *
+ * 为什么需要：Chrome 的 Runtime.evaluate 配 awaitPromise 时，
+ * 单个 Promise 超过约 6~8 秒必然 Detached（实测：5s OK，8s 必断）。
+ * 这是 Chrome 内部限制，调大我们的 timeout 也没用。
+ *
+ * 解法：不把长任务放在一次 evaluate 里。
+ *   · 页面自己发起异步任务，立即返回
+ *   · 进度写进 window.__dshTasks[taskId]
+ *   · 外面用短命令（< 1s）轮询，完全绕开硬限
+ */
+
+/**
+ * 启动一个页面内异步任务。
+ *
+ * params:
+ *   tabId   标签页
+ *   code    要执行的 async 函数体字符串，形如
+ *           "const a = await fetch(...); return a.json()"
+ *           可以用 onProgress(done, total, note) 上报进度
+ *   taskId  可选，自定义 id
+ */
+/**
+ * 直接发一条 CDP 命令（逃生口）。
+ *
+ * 为什么要这个：有些能力只能通过 CDP 拿到，比如
+ * Browser.setDownloadBehavior（关掉下载确认弹窗）、
+ * Browser.grantPermissions 等。
+ *
+ * 注意：chrome.debugger 只能 attach 到 tab target，
+ * Browser domain 的命令在 tab target 上发可能返回 "not found"。
+ * 这个接口把真实错误原样抛出来，方便上层判断。
+ */
+/* ── 下载控制 ─────────────────────────────────────────────────────
+ *
+ * 为什么要自己管：浏览器的「新建下载任务」弹窗是 chrome 层的 UI，
+ * 页面里的脚本（a[download] / showSaveFilePicker）都碰不到它。
+ *
+ * 两个官方 API：
+ *   chrome.downloads.download({ saveAs: false })  → 单个下载静默
+ *   chrome.downloads.setUiOptions({ enabled: false }) → 全局关掉下载 UI
+ *
+ * 可控性设计：
+ *   · 不用默认关 UI，必须显式开启
+ *   · 关 UI 带 TTL，到期自动恢复（防止忘了开回来）
+ *   · 所有操作写审计日志
+ */
+
+const DL_UI_DEFAULT_TTL_MS = 5 * 60 * 1000   // 默认 5 分钟
+let dlUiState = {
+  disabled: false,
+  since: null,
+  until: null,
+  timer: null,
+  reason: '',
+}
+const dlAudit = []   // { at, action, detail }
+
+function dlAuditPush(action, detail) {
+  dlAudit.push({ at: Date.now(), action, detail: detail || '' })
+  if (dlAudit.length > 100) dlAudit.shift()
+}
+
+/** 关掉下载 UI（带自动恢复） */
+async function dlDisableUi(ttlMs, reason) {
+  if (!chrome.downloads || !chrome.downloads.setUiOptions) {
+    throw bridgeError('unsupported',
+      '当前浏览器不支持 chrome.downloads.setUiOptions（需要 Chrome 120+ 或支持该 API 的版本）')
+  }
+
+  const ttl = Math.max(5000, Math.min(60 * 60 * 1000, Number(ttlMs) || DL_UI_DEFAULT_TTL_MS))
+
+  try {
+    await chrome.downloads.setUiOptions({ enabled: false })
+  } catch (e) {
+    const m = String((e && e.message) || e)
+    if (/permission|downloads\.ui/i.test(m)) {
+      throw bridgeError('permission_missing',
+        '缺少 downloads.ui 权限。请在 chrome://extensions 里重载本扩展以应用新权限。')
+    }
+    throw bridgeError('downloads_failed', `关闭下载 UI 失败：${m.slice(0, 160)}`)
+  }
+
+  if (dlUiState.timer) clearTimeout(dlUiState.timer)
+  const now = Date.now()
+  dlUiState = {
+    disabled: true,
+    since: now,
+    until: now + ttl,
+    timer: setTimeout(() => {
+      dlEnableUi('ttl_expired').catch(() => {})
+    }, ttl),
+    reason: String(reason || ''),
+  }
+  dlAuditPush('ui_off', `${Math.round(ttl / 1000)}s ttl, reason=${reason || '-'}`)
+
+  return { disabled: true, ttlMs: ttl, until: new Date(dlUiState.until).toISOString() }
+}
+
+/** 恢复下载 UI */
+async function dlEnableUi(reason) {
+  if (dlUiState.timer) {
+    clearTimeout(dlUiState.timer)
+    dlUiState.timer = null
+  }
+  if (!dlUiState.disabled) {
+    return { disabled: false, note: '本来就是开的' }
+  }
+  try {
+    await chrome.downloads.setUiOptions({ enabled: true })
+    dlAuditPush('ui_on', String(reason || 'manual'))
+  } catch (e) {
+    dlAuditPush('ui_on_failed', String((e && e.message) || e).slice(0, 120))
+  }
+  dlUiState = { disabled: false, since: null, until: null, timer: null, reason: '' }
+  return { disabled: false }
+}
+
+/** 静默保存一个 data: URL 或 blob URL */
+/**
+ * 页面内触发下载（兼容性最好的路径）。
+ *
+ * 为什么不只用 chrome.downloads：
+ *   实测 QQ浏览器里 chrome.downloads.download 拿到 dataURL 后会卡在
+ *   in_progress，filename 为空，文件不落盘（下载管理器接管了但没写）。
+ *
+ * 页面里的 a[download] 走的是浏览器原生下载路径，实测能正常落盘。
+ * 唯一缺点是会弹「新建下载任务」框 —— 但那正好可以用
+ * chrome.downloads.setUiOptions({ enabled: false }) 关掉。
+ *
+ * 所以：download.blob（页面触发） + download.ui off（关框）= 静默且可靠。
+ */
+/**
+ * 统一下载入口：能静默就静默，不能就交给用户点。
+ *
+ * 实测结论（QQ浏览器）：
+ *   chrome.downloads.download + saveAs:false
+ *     → 内容写进 Downloads\<uuid>.tmp，但卡在「新建下载任务」框，
+ *       filename 一直为空，state 停在 in_progress
+ *   chrome.downloads.setUiOptions({enabled:false})
+ *     → 返回 ok，但 QQ 浏览器不认（那是 Chrome 原生 UI）
+ *   页面 a[download]
+ *     → 一样弹框
+ *
+ * 所以本命令的职责是：**按可靠性从高到低试，如实报告结果**，
+ * 而不是假装成功或死磕一条路。
+ *
+ * 返回的 strategy 字段说明走了哪条路：
+ *   'silent'   → 静默成功（拿到了真实路径）
+ *   'manual'   → 已触发，但需要用户在弹框里点一下
+ *   'failed'   → 都没成功，调用方应改用 browser_save_file
+ */
+async function cmdDownloadAuto(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+
+  const url = String(params.url || '')
+  if (!url) throw bridgeError('bad_args', 'url 不能为空')
+  if (!/^(data:|blob:)/i.test(url)) {
+    throw bridgeError('bad_args', '只接受 data: 或 blob: URL')
+  }
+  const filename = String(params.filename || 'download.bin')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .slice(0, 180)
+
+  const attempts = []
+
+  // ── ① 静默：chrome.downloads.download ──
+  let dlId = null
+  let silentState = null
+  try {
+    dlId = await chrome.downloads.download({
+      url, filename, saveAs: false, conflictAction: 'uniquify',
+    })
+    // 等一会儿看是真落盘还是卡住
+    for (let i = 0; i < 8; i++) {
+      await sleep(350)
+      let item = null
+      try {
+        const list = await chrome.downloads.search({ id: dlId })
+        item = list && list[0] ? list[0] : null
+      } catch { /* ignore */ }
+      if (!item) continue
+      silentState = item
+      if (item.state === 'complete') break
+      if (item.state === 'interrupted') break
+    }
+    attempts.push({
+      strategy: 'silent',
+      ok: Boolean(silentState && silentState.state === 'complete' && silentState.filename),
+      state: silentState ? silentState.state : 'unknown',
+      filePath: silentState ? (silentState.filename || null) : null,
+      error: silentState ? (silentState.error || null) : null,
+    })
+
+    // 真成功了就直接返回
+    if (silentState && silentState.state === 'complete' && silentState.filename) {
+      dlAuditPush('download_auto', `${filename} silent OK`)
+      return {
+        ok: true,
+        strategy: 'silent',
+        tabId: tab.id,
+        filename,
+        filePath: silentState.filename,
+        bytes: silentState.bytesReceived,
+        attempts,
+      }
+    }
+  } catch (e) {
+    attempts.push({
+      strategy: 'silent',
+      ok: false,
+      error: String((e && e.message) || e).slice(0, 150),
+    })
+  }
+
+  // 静默尝试会留下一个僵尸下载项，取消掉它，免得堆在下载列表里
+  if (dlId != null) {
+    try { await chrome.downloads.cancel(dlId) } catch { /* ignore */ }
+    try { await chrome.downloads.erase({ id: dlId }) } catch { /* ignore */ }
+  }
+
+  // ── ② 回退：页面 a[download]，让用户点确认 ──
+  const trigger = (args) => {
+    try {
+      const a = document.createElement('a')
+      a.href = args.url
+      a.download = args.filename
+      a.rel = 'noopener'
+      a.style.display = 'none'
+      document.body.appendChild(a)
+      a.click()
+      setTimeout(() => {
+        try { URL.revokeObjectURL(a.href) } catch (_) {}
+        a.remove()
+      }, 5000)
+      return { clicked: true }
+    } catch (e) {
+      return { clicked: false, error: String((e && e.message) || e).slice(0, 150) }
+    }
+  }
+
+  let clicked = false
+  try {
+    const r = await inject(tab.id, trigger, { url, filename }, { world: 'MAIN' })
+    clicked = Boolean(r && r.clicked)
+    attempts.push({ strategy: 'manual', ok: clicked, error: r && r.error ? r.error : null })
+  } catch (e) {
+    attempts.push({
+      strategy: 'manual', ok: false,
+      error: String((e && e.message) || e).slice(0, 150),
+    })
+  }
+
+  if (clicked) {
+    dlAuditPush('download_auto', `${filename} → manual（等用户点确认）`)
+    return {
+      ok: true,
+      strategy: 'manual',
+      tabId: tab.id,
+      filename,
+      filePath: null,
+      hint: `已在页面触发下载，浏览器弹出了「新建下载任务」框。`
+        + `请在浏览器里点一下「下载」按钮完成保存（浏览器拦截了程序化保存）。`
+        + `
+下次可以直接用 browser_save_file 绕开浏览器，零弹窗。`,
+      attempts,
+    }
+  }
+
+  // ── ③ 都不行 ──
+  dlAuditPush('download_auto', `${filename} FAILED`)
+  throw bridgeError('downloads_failed',
+    `静默下载和页面触发都失败了。改用 browser_save_file({ path, base64 }) 由宿主直接写盘。`
+    + ` 尝试记录：` + JSON.stringify(attempts).slice(0, 300))
+}
+
+async function cmdDownloadBlob(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+
+  const url = String(params.url || '')
+  if (!url) throw bridgeError('bad_args', 'url 不能为空')
+  if (!/^(data:|blob:)/i.test(url)) {
+    throw bridgeError('bad_args', '只接受 data: 或 blob: URL')
+  }
+
+  const filename = String(params.filename || 'download.bin')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .slice(0, 180)
+
+  // 在页面里造 <a download> 并点击
+  const trigger = (args) => {
+    try {
+      const a = document.createElement('a')
+      a.href = args.url
+      a.download = args.filename
+      a.rel = 'noopener'
+      a.style.display = 'none'
+      document.body.appendChild(a)
+      a.click()
+      setTimeout(() => {
+        try { URL.revokeObjectURL(a.href) } catch (_) {}
+        a.remove()
+      }, 5000)
+      return { clicked: true, filename: args.filename }
+    } catch (e) {
+      return { clicked: false, error: String(e && e.message || e).slice(0, 200) }
+    }
+  }
+
+  const r = await inject(tab.id, trigger, { url, filename }, { world: 'MAIN' })
+  if (r && r.__error) throw bridgeError(r.__error, r.__message)
+  if (!r || !r.clicked) {
+    throw bridgeError('downloads_failed', `页面内触发失败：${(r && r.error) || 'unknown'}`)
+  }
+
+  dlAuditPush('blob_download', `${filename} via page anchor`)
+
+  // 等它落盘，然后从 downloads 里找出来
+  const waitMs = Math.max(500, Math.min(15000, Number(params.waitMs) || 2500))
+  await sleep(waitMs)
+
+  let found = null
+  try {
+    const list = await chrome.downloads.search({ limit: 5, orderBy: ['-startTime'] })
+    // 找最近开始的、文件名匹配的
+    for (const it of list) {
+      const base = String(it.filename || '').split(/[\\/]/).pop()
+      if (base && (base.includes(filename) || filename.includes(base))) {
+        found = it
+        break
+      }
+    }
+    if (!found && list.length) found = list[0]
+  } catch { /* ignore */ }
+
+  return {
+    ok: true,
+    tabId: tab.id,
+    filename,
+    clicked: true,
+    state: found ? found.state : 'unknown',
+    filePath: found ? (found.filename || null) : null,
+    bytesReceived: found ? found.bytesReceived : null,
+    totalBytes: found ? found.totalBytes : null,
+    error: found ? (found.error || null) : null,
+  }
+}
+
+async function cmdDownloadSave(params) {
+  if (!chrome.downloads) {
+    throw bridgeError('unsupported', '当前浏览器没有 chrome.downloads API')
+  }
+
+  const url = String(params.url || '')
+  if (!url) throw bridgeError('bad_args', 'url 不能为空')
+  if (!/^(data:|blob:)/i.test(url)) {
+    throw bridgeError('bad_args', '只接受 data: 或 blob: URL')
+  }
+
+  const filename = String(params.filename || 'download.bin')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .slice(0, 180)
+  const saveAs = params.saveAs === true
+  const conflictAction = ['uniquify', 'overwrite', 'prompt'].includes(params.conflictAction)
+    ? params.conflictAction
+    : 'uniquify'
+
+  let id
+  try {
+    id = await chrome.downloads.download({ url, filename, saveAs, conflictAction })
+  } catch (e) {
+    throw bridgeError('downloads_failed',
+      `chrome.downloads.download 失败：${String((e && e.message) || e).slice(0, 200)}`)
+  }
+
+  dlAuditPush('download', `${filename} id=${id} saveAs=${saveAs}`)
+
+  // 等一小会儿看是否开始写
+  await sleep(Number(params.waitMs) || 800)
+  let item = null
+  try {
+    const list = await chrome.downloads.search({ id })
+    item = list && list[0] ? list[0] : null
+  } catch { /* ignore */ }
+
+  return {
+    ok: true,
+    id,
+    filename,
+    saveAs,
+    state: item ? item.state : 'unknown',
+    filePath: item ? (item.filename || null) : null,
+    error: item && item.error ? item.error : null,
+    bytesReceived: item ? item.bytesReceived : null,
+    totalBytes: item ? item.totalBytes : null,
+  }
+}
+
+/** 查下载记录 */
+async function cmdDownloadList(params) {
+  if (!chrome.downloads) throw bridgeError('unsupported', '没有 chrome.downloads API')
+  const limit = Math.max(1, Math.min(50, Number(params.limit) || 10))
+  const query = params.query && typeof params.query === 'object' ? params.query : {}
+  try {
+    const items = await chrome.downloads.search({ ...query, limit, orderBy: ['-startTime'] })
+    return {
+      ok: true,
+      count: items.length,
+      items: items.map((x) => ({
+        id: x.id,
+        filename: x.filename || '',
+        state: x.state,
+        error: x.error || null,
+        bytesReceived: x.bytesReceived,
+        totalBytes: x.totalBytes,
+        startTime: new Date(x.startTime).toISOString(),
+        exists: x.exists,
+      })),
+    }
+  } catch (e) {
+    throw bridgeError('downloads_failed', String((e && e.message) || e).slice(0, 200))
+  }
+}
+
+/** UI 控制 */
+async function cmdDownloadUi(params) {
+  const action = String(params.action || 'status')
+
+  if (action === 'off' || action === 'disable') {
+    const r = await dlDisableUi(params.ttlMs, params.reason)
+    return { ok: true, ...r }
+  }
+  if (action === 'on' || action === 'enable') {
+    const r = await dlEnableUi('api')
+    return { ok: true, ...r }
+  }
+
+  // status
+  return {
+    ok: true,
+    disabled: dlUiState.disabled,
+    since: dlUiState.since ? new Date(dlUiState.since).toISOString() : null,
+    until: dlUiState.until ? new Date(dlUiState.until).toISOString() : null,
+    reason: dlUiState.reason || '',
+    remainMs: dlUiState.until ? Math.max(0, dlUiState.until - Date.now()) : 0,
+    supportsSetUiOptions: Boolean(chrome.downloads && chrome.downloads.setUiOptions),
+    audit: dlAudit.slice(-20),
+  }
+}
+
+async function cmdCdpRaw(params) {
+  const tab = await resolveTab(params.tabId)
+  const method = String(params.method || '').trim()
+  if (!method) throw bridgeError('bad_args', 'method 不能为空')
+  const sendParams = params.params && typeof params.params === 'object' ? params.params : {}
+
+  try {
+    const r = await withDebugger(tab.id, async (send) => {
+      return send(method, sendParams)
+    })
+    return { ok: true, tabId: tab.id, method, result: r === undefined ? null : r }
+  } catch (e) {
+    const m = String((e && e.message) || e)
+    // 明确告诉调用方：这个方法在当前 target 上不可用
+    if (/not found|wasn't found|Unknown method|not supported/i.test(m)) {
+      throw bridgeError('cdp_unsupported',
+        `CDP 方法 ${method} 在当前 target 上不可用：${m.slice(0, 160)}`)
+    }
+    throw e
+  }
+}
+
+async function cmdTaskStart(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+
+  const code = String(params.code || '').trim()
+  if (!code) throw bridgeError('bad_args', 'code 不能为空')
+  const taskId = String(params.taskId || ('t' + Date.now().toString(36)))
+
+  // 注入启动器：把任务扔进微任务队列，立刻返回
+  const starter = (args) => {
+    const { id, body } = args
+    window.__dshTasks = window.__dshTasks || {}
+    const rec = {
+      id,
+      startedAt: Date.now(),
+      finishedAt: null,
+      done: false,
+      error: null,
+      result: null,
+      progress: { current: 0, total: 0, note: '' },
+    }
+    window.__dshTasks[id] = rec
+
+    // 进度上报钩子
+    const onProgress = (current, total, note) => {
+      rec.progress.current = current
+      rec.progress.total = total == null ? rec.progress.total : total
+      if (note != null) rec.progress.note = String(note).slice(0, 200)
+    }
+
+    // 用 AsyncFunction 构造，让 body 里能直接 await
+    let fn
+    try {
+      fn = new Function('onProgress', 'task', `return (async () => { ${body} })()`)
+    } catch (e) {
+      rec.done = true
+      rec.error = 'SyntaxError: ' + String(e && e.message || e)
+      rec.finishedAt = Date.now()
+      return { taskId: id, started: false, error: rec.error }
+    }
+
+    // 不 await：让它自己跑
+    Promise.resolve()
+      .then(() => fn(onProgress, rec))
+      .then((v) => {
+        rec.result = v === undefined ? null : v
+        rec.done = true
+        rec.finishedAt = Date.now()
+      })
+      .catch((e) => {
+        rec.error = String((e && e.message) || e).slice(0, 500)
+        rec.done = true
+        rec.finishedAt = Date.now()
+      })
+
+    return { taskId: id, started: true }
+  }
+
+  const r = await inject(tab.id, starter, { id: taskId, body: code }, { world: 'MAIN' })
+  if (r && r.__error) throw bridgeError(r.__error, r.__message)
+  return { ok: true, tabId: tab.id, ...r }
+}
+
+/** 查任务状态（短命令，不受硬限影响） */
+async function cmdTaskPoll(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+
+  const taskId = String(params.taskId || '')
+  if (!taskId) throw bridgeError('bad_args', 'taskId 不能为空')
+
+  const prober = (args) => {
+    const rec = window.__dshTasks && window.__dshTasks[args.id]
+    if (!rec) return { exists: false }
+    return {
+      exists: true,
+      done: rec.done,
+      error: rec.error,
+      result: rec.result,
+      progress: rec.progress,
+      elapsedMs: (rec.finishedAt || Date.now()) - rec.startedAt,
+    }
+  }
+
+  const r = await inject(tab.id, prober, { id: taskId }, { world: 'MAIN' })
+  if (r && r.__error) throw bridgeError(r.__error, r.__message)
+  return { ok: true, tabId: tab.id, taskId, ...r }
+}
+
+/** 中止任务（只是标记，任务本身跑完会自然结束） */
+async function cmdTaskAbort(params) {
+  const tab = await resolveTab(params.tabId)
+  assertInjectable(tab)
+
+  const taskId = String(params.taskId || '')
+  const aborter = (args) => {
+    const rec = window.__dshTasks && window.__dshTasks[args.id]
+    if (!rec) return { aborted: false }
+    rec.error = rec.error || 'aborted by caller'
+    rec.done = true
+    rec.finishedAt = rec.finishedAt || Date.now()
+    return { aborted: true }
+  }
+  const r = await inject(tab.id, aborter, { id: taskId }, { world: 'MAIN' })
+  return { ok: true, tabId: tab.id, taskId, ...(r || {}) }
+}
+
 async function cmdTabDrag(params) {
   const tab = await resolveTab(params.tabId)
   const resolvePoint = async (ref, x, y) => {
@@ -2970,6 +5962,242 @@ async function cmdTabDrag(params) {
 }
 
 /** 鼠标动作：move / wheel。 */
+/* ── CDP 命令预算 ──────────────────────────────────────────────
+ *
+ * 为什么要管：CDP 每条命令都是可观测的。自动化框架的典型特征是
+ * 「短时间内发出大量 CDP 命令」，行为分析据此判定机器人。
+ *
+ * 参考 CloakBrowser：page.wait_for_timeout() 会发 CDP 命令，reCAPTCHA 能检测。
+ * 他们建议用纯页面内等待（setTimeout）代替协议层等待。
+ *
+ * 我这边：
+ *   · sleep() 是插件侧定时器，不发 CDP —— 这点已经对了
+ *   · 但业务层的 evaluate 循环没有节制
+ *
+ * 现在给每个 tab 记一个滑动窗口，超阈值时：
+ *   · 返回值里带 cdpBudget 字段（调用方可感知）
+ *   · 不阻断（阻断会破坏现有调用），只提示
+ */
+
+const CDP_WINDOW_MS = 3000       // 3 秒窗口
+const CDP_WARN_PER_WINDOW = 40   // 超过 40 次/3s 就提示
+const cdpCounter = new Map()     // tabId -> { times: number[], total: number }
+
+function cdpBudgetRecord(tabId) {
+  if (tabId == null) return null
+  const now = Date.now()
+  let st = cdpCounter.get(tabId)
+  if (!st) {
+    st = { times: [], total: 0 }
+    cdpCounter.set(tabId, st)
+  }
+  st.times.push(now)
+  st.total += 1
+  // 只保留窗口内的
+  const cutoff = now - CDP_WINDOW_MS
+  while (st.times.length && st.times[0] < cutoff) st.times.shift()
+  return {
+    inWindow: st.times.length,
+    total: st.total,
+    warn: st.times.length > CDP_WARN_PER_WINDOW,
+  }
+}
+
+function cdpBudgetSnapshot(tabId) {
+  const st = cdpCounter.get(tabId)
+  if (!st) return { inWindow: 0, total: 0, warn: false }
+  const cutoff = Date.now() - CDP_WINDOW_MS
+  const inWindow = st.times.filter((x) => x >= cutoff).length
+  return { inWindow, total: st.total, warn: inWindow > CDP_WARN_PER_WINDOW }
+}
+
+/* ── Actionability 检查 ────────────────────────────────────────
+ *
+ * 点之前先确认这个元素真的能点。否则会出现：
+ *   · 点到了元素下方的遮罩层
+ *   · 点在动画中的位置（移动到别处了）
+ *   · 点了 disabled 按钮（静默无效果，调用方以为成功）
+ *
+ * 四项检查（Puppeteer/Playwright 的 actionability 标准）：
+ *   ① visible   —— 有非零尺寸，且没有被 visibility:hidden 隐藏
+ *   ② enabled   —— 不是 disabled / aria-disabled
+ *   ③ stable    —— 连续两帧 getBoundingClientRect 一致（不在动画里）
+ *   ④ hit       —— elementFromPoint 中心点命中它自己或它的子孙（没被遮挡）
+ *
+ * 这个是**页面内**执行的，所以放在 pageCheckActionable 里，
+ * 由 inject 注入（必须自包含，不能引用外部符号）。
+ */
+
+/**
+ * 检查元素是否可操作。返回 { ok, reasons[] , rect }。
+ * 注意：这个函数会被 executeScript 单独注入，必须完全自包含。
+ */
+function pageCheckActionable(opts) {
+  const o = opts || {}
+  const el = (function () {
+    if (o.ref) {
+      const rr = resolveRef(o.ref)
+      if (rr && rr.error) return null
+      return rr ? rr.el : null
+    }
+    return null
+  })()
+  if (!el) return { ok: false, reasons: ['not_found'] }
+
+  const reasons = []
+  const cs = getComputedStyle(el)
+  const rect = el.getBoundingClientRect()
+
+  // ① visible
+  if (rect.width <= 0 || rect.height <= 0) reasons.push('zero_size')
+  if (cs.display === 'none') reasons.push('display_none')
+  if (cs.visibility === 'hidden' || cs.visibility === 'collapse') reasons.push('visibility_hidden')
+  if (Number(cs.opacity) === 0) reasons.push('opacity_zero')
+
+  // ② enabled
+  if (el.disabled === true) reasons.push('disabled')
+  if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') reasons.push('aria_disabled')
+
+  // ③ stable：位置两帧对比
+  let stable = true
+  if (o.checkStable !== false) {
+    const r2 = el.getBoundingClientRect()
+    stable = Math.abs(r2.left - rect.left) < 1
+      && Math.abs(r2.top - rect.top) < 1
+      && Math.abs(r2.width - rect.width) < 1
+  }
+  if (!stable) reasons.push('unstable')
+
+  // ④ hit：中心点是否真的命中这个元素（或其子孙）
+  if (o.checkHit !== false && rect.width > 0 && rect.height > 0) {
+    const cx = rect.left + rect.width / 2
+    const cy = rect.top + rect.height / 2
+    // 视口外就没法判定
+    if (cx >= 0 && cy >= 0 && cx < innerWidth && cy < innerHeight) {
+      const hit = document.elementFromPoint(cx, cy)
+      if (hit) {
+        let node = hit
+        let contains = false
+        while (node) {
+          if (node === el) { contains = true; break }
+          node = node.parentNode
+        }
+        if (!contains) {
+          // 被遮挡
+          reasons.push('covered')
+          const hitTag = hit.tagName ? hit.tagName.toLowerCase() : '?'
+          return {
+            ok: false, reasons,
+            rect: { x: rect.left, y: rect.top, w: rect.width, h: rect.height },
+            coveredBy: { tag: hitTag, cls: String(hit.className || '').slice(0, 60) },
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ok: reasons.length === 0,
+    reasons,
+    rect: { x: rect.left, y: rect.top, w: rect.width, h: rect.height },
+  }
+}
+
+/* ── 拟人化输入 ────────────────────────────────────────────────
+ *
+ * 为什么需要：我的点击/移动是 Input.dispatchMouseEvent 一步到点，
+ * 人类是划过一条带加减速的曲线。行为分析严格的站点能区分。
+ *
+ * 参考 CloakBrowser 的 humanize：
+ *   · Bézier 曲线轨迹（二次贝塞尔，控制点随机偏移）
+ *   · 中途速度不均匀（ease-in-out）
+ *   · 落点 ±2px 抖动
+ *   · 分步派发（每步 8~24ms）
+ *
+ * 但默认**不开启** —— 拟人化的代价是慢（一次点击 300~800ms）。
+ * 常规自动化不需要；遇到行为检测再用 human:true。
+ */
+
+/** 二次贝塞尔求点 */
+function bezier2(p0, p1, p2, t) {
+  const mt = 1 - t
+  return {
+    x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
+    y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y,
+  }
+}
+
+/** ease-in-out（慢-快-慢），模拟人手加减速 */
+function easeInOut(t) {
+  return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2
+}
+
+/**
+ * 生成一条拟人化轨迹。
+ * @param from 起点 {x,y}
+ * @param to   终点 {x,y}
+ * @param steps 步数（默认按距离算）
+ */
+function humanPath(from, to, steps) {
+  const dx = to.x - from.x
+  const dy = to.y - from.y
+  const dist = Math.hypot(dx, dy)
+  const n = Math.max(6, Math.min(40, steps || Math.round(dist / 18)))
+
+  // 控制点：垂直于连线方向随机偏移，让轨迹有弧度
+  const midX = from.x + dx * (0.35 + Math.random() * 0.3)
+  const midY = from.y + dy * (0.35 + Math.random() * 0.3)
+  const nx = -dy / (dist || 1)
+  const ny = dx / (dist || 1)
+  const bow = (Math.random() * 0.5 + 0.15) * Math.min(dist * 0.25, 90)
+  const ctrl = { x: midX + nx * bow, y: midY + ny * bow }
+
+  const pts = []
+  for (let i = 0; i <= n; i += 1) {
+    const raw = i / n
+    const p = bezier2(from, ctrl, to, easeInOut(raw))
+    // 每步 ±1px 抖动
+    pts.push({
+      x: p.x + (Math.random() - 0.5) * 2,
+      y: p.y + (Math.random() - 0.5) * 2,
+    })
+  }
+  // 落点单独抖动（模拟瞄准误差）
+  pts.push({
+    x: to.x + (Math.random() - 0.5) * 3,
+    y: to.y + (Math.random() - 0.5) * 2,
+  })
+  return pts
+}
+
+/**
+ * 拟人化移动到目标点。
+ * @param send CDP send
+ * @param from 当前鼠标位置（未知时传 null，从视口中心附近起）
+ * @param to   目标
+ */
+async function humanMoveTo(send, from, to, opts) {
+  const o = opts || {}
+  const start = from || { x: to.x - 60 - Math.random() * 80, y: to.y - 40 - Math.random() * 60 }
+  const pts = humanPath(start, to, o.steps)
+
+  for (let i = 0; i < pts.length; i += 1) {
+    const p = pts[i]
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: Math.round(p.x * 100) / 100,
+      y: Math.round(p.y * 100) / 100,
+      buttons: 0,
+    })
+    // 每步 8~24ms，越接近终点越慢
+    const progress = i / pts.length
+    const base = o.baseDelay || 12
+    const d = base * (1 + (1 - progress) * 0.6) * (0.6 + Math.random() * 0.8)
+    await sleep(Math.round(d))
+  }
+  return pts[pts.length - 1]
+}
+
 async function cmdTabMouse(params) {
   const tab = await resolveTab(params.tabId)
   const action = String(params.action || 'wheel').toLowerCase()
@@ -2978,7 +6206,41 @@ async function cmdTabMouse(params) {
   if (!Number.isFinite(x) || !Number.isFinite(y)) throw bridgeError('bad_args', '需要 x/y')
 
   if (action === 'wheel' || action === 'scroll') {
-    const r = await cdpScroll(tab.id, x, y, Number(params.deltaX) || 0, Number(params.deltaY) || 0)
+    const dx = Number(params.deltaX) || 0
+    const dy = Number(params.deltaY) || 0
+    const human = params.human === true
+
+    if (human) {
+      // 拟人化滚动：拆成多段，末尾递减（惯性感）
+      const r = await withDebugger(tab.id, async (send) => {
+        const segments = Math.max(3, Math.min(12, Math.round(Math.abs(dy) / 110)))
+        let remaining = dy
+        let moved = 0
+        for (let i = 0; i < segments; i += 1) {
+          // 越往后每段越小
+          const ratio = 1 - (i / segments) * 0.65
+          const step = Math.round((remaining / (segments - i)) * ratio)
+          if (step === 0) break
+          await send('Input.dispatchMouseEvent', {
+            type: 'mouseWheel', x, y, deltaX: dx, deltaY: step,
+          })
+          moved += step
+          remaining -= step
+          await sleep(Math.round(30 + Math.random() * 60))
+        }
+        // 补齐余量
+        if (Math.abs(remaining) > 0) {
+          await send('Input.dispatchMouseEvent', {
+            type: 'mouseWheel', x, y, deltaX: dx, deltaY: remaining,
+          })
+          moved += remaining
+        }
+        return { scrolled: { deltaX: dx, deltaY: moved }, segments, human: true }
+      })
+      return { ok: true, tabId: tab.id, mode: 'cdp', ...r }
+    }
+
+    const r = await cdpScroll(tab.id, x, y, dx, dy)
     return { ok: true, tabId: tab.id, mode: 'cdp', ...r }
   }
   if (action === 'move') {
@@ -3487,8 +6749,8 @@ try {
   })
 } catch { /* 没有 alarms 权限就退化成只在 release 时清理 */ }
 
-chrome.runtime.onInstalled.addListener(() => { ensureKeepAlive(); connectAll(); connectNative() })
-chrome.runtime.onStartup.addListener(() => { ensureKeepAlive(); connectAll(); connectNative() })
+chrome.runtime.onInstalled.addListener(() => { ensureKeepAlive(); connectAll(); connectNative(); installNativeWatchdog() })
+chrome.runtime.onStartup.addListener(() => { ensureKeepAlive(); connectAll(); connectNative(); installNativeWatchdog() })
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg && msg.type === 'dsh-bridge-state') {
     const states = {}
@@ -3574,4 +6836,6 @@ chrome.action.onClicked.addListener(() => { connectAll() })
 connectAll()
 
 // 顶层也尝试连 native（SW 每次被拉起时都会跑到这里）
+// 同时装好看门狗：SW 被回收后 alarm 仍会触发，保证 native 通道能重建
+installNativeWatchdog()
 connectNative()

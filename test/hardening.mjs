@@ -58,11 +58,23 @@ ok(BG.includes('chrome.debugger.onDetach.addListener'), '★ 外部 detach 时�
 ok(/No tab with|not found|Invalid tab/.test(BG), '识别标签已销毁')
 
 {
-  // withDebugger 内部不应该再有 detach
+  // withDebugger 正常结束时不该 detach（保留租约复用）；
+  // 只有重连路径里才 detach 掉死会话。两件事要分开断言。
   const i = BG.indexOf('async function withDebugger(')
   const j = BG.indexOf('async function cdpClick(')
   const body = BG.slice(i, j)
-  ok(!body.includes('chrome.debugger.detach'), '★ withDebugger 不再自己 detach')
+
+  // 成功路径：返回值后直接 return，没有 detach
+  const okPath = body.indexOf('const r = await attempt()')
+  const okEnd = body.indexOf('} catch (e)', okPath)
+  const okSeg = okPath >= 0 && okEnd > okPath ? body.slice(okPath, okEnd) : ''
+  ok(!okSeg.includes('chrome.debugger.detach'),
+     '★ 成功路径不 detach（保留租约复用）')
+
+  // 重连路径：必须先 detach 掉死会话
+  ok(body.includes('chrome.debugger.detach'),
+     '★ 重连路径会 detach 死会话')
+
   ok(body.includes('reused'), '有复用判定')
 }
 

@@ -132,8 +132,11 @@ tabId 全局唯一  →  桥记住每个 tabId 归哪个连接  →  带 tabId �
 | 级别 | 允许什么 | 默认 |
 |---|---|---|
 | 只读 | 快照、截图、读文本 | ✅ 所有站点 |
-| 可写 | 点击、输入、提交 | ❌ 需在侧边栏授权 |
-| 高危 | 密码框、支付、删除、退款 | ⚠️ 需 `confirmDanger: true` |
+| 可写 | 点击、输入、提交 | ✅ **所有站点**（默认信任） |
+| 黑名单 | 命中即只读 | ❌ 需你主动添加 |
+
+**默认全部放行，不做高危拦截。** 你装这个插件就是要让它干活，
+黑名单和急停已经给了你主动叫停的手段。
 
 侧边栏「站点授权」里可以把某个域名设为「可写」。也可以单次临时放行：
 
@@ -141,17 +144,14 @@ tabId 全局唯一  →  桥记住每个 tabId 归哪个连接  →  带 tabId �
 browser_click({ tabId, ref: 'e3-5', allowWrite: true })
 ```
 
-高危动作（文字含「支付 / 删除 / 退款 / 提交订单」，或目标是密码框）会先拦下来：
+高危动作（文字含「支付 / 删除 / 退款 / 提交订单」，或目标是密码框）
+**不会拦截**，但会在动作记录里标成 `待确认` 状态，方便你事后核对：
 
-```json
-{
-  "ok": false,
-  "error": "danger_confirm_required",
-  "reason": "目标文字含高危词：提交订单"
-}
+```
+14:32  shop.example.com  click · text=提交订单  待确认
 ```
 
-确认要执行就再调一次并传 `confirmDanger: true`。
+这是刻意的：默认信任你的判断，只留记录。
 
 ### 急停
 
@@ -502,6 +502,14 @@ browser_navigate({ url: "...", browser: "qqbrowser" })  // 只动 QQ浏览器
 |---|---|---|
 | `extension_disconnected` | 扩展没连上桥 | `browser_status` 看连接数；点扩展图标唤醒 |
 | `timeout` | 命令超时 | 页面可能卡住；先 `browser_snapshot` 探状态 |
+| `eval_timeout` | 脚本执行超时（默认 25 秒） | 拆成小步：每次只做一件事，或分多次调用 |
+| `page_busy` | 页面负载过高，CDP 无法响应 | 等页面跑完；长活改用 `browser_task_start` 拆步 |
+| `not_actionable` | 元素不可点击（遮挡/动画/禁用） | 传 `strict:false` 强制尝试，或先等元素稳定 |
+| `tab_ambiguous` | 有多个标签可选，无法确定用哪个 | 先 `browser_tab_which` 看候选，再显式传 `tabId` |
+| `unsupported` | 浏览器不支持该 API | 换 Chrome 120+ 或更新扩展 |
+| `permission_missing` | 扩展缺少权限 | chrome://extensions 重载扩展 |
+| `downloads_failed` | 下载失败 | 看 message 具体原因 |
+| `cdp_unsupported` | CDP 方法在此 target 不可用 | Browser domain 需 browser target |
 | `tab_not_found` | 标签不存在或已关闭 | 重新 `browser_tabs` 拿 id |
 | `restricted_page` | 浏览器内部页（`chrome://` 等） | 换普通网页标签 |
 | `restricted_store` | 扩展商店页面 | 换页面，任何扩展都动不了 |

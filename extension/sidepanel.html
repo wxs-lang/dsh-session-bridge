@@ -200,6 +200,7 @@
     <div class="warnbox" id="kill-hint" style="display:none">
       急停已开启。Agent 只能读取页面，不能点击、输入或提交。
     </div>
+    <div class="tip">默认所有站点都可写。要限制某个站点，把它加到下面的黑名单。</div>
   </section>
 
   <!-- 连接状态 -->
@@ -235,7 +236,7 @@
       <button id="btn-block">拉黑</button>
     </div>
     <div id="block-list"><div class="empty">黑名单为空。</div></div>
-    <div class="tip">黑名单优先级最高：命中就只读，信任模式也不管用。</div>
+    <div class="tip">这是唯一的限制手段：命中的域名只读，其余全部放行。</div>
   </section>
 
   <!-- 白名单（只在关闭信任模式时有用） -->

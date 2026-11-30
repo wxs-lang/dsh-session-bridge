@@ -1,13 +1,15 @@
 {
   "manifest_version": 3,
   "name": "大肥鱼 · DSH Session Bridge",
-  "version": "2.8.0",
+  "version": "2.9.1",
   "description": "让 DSH 在你已登录的浏览器里后台干活：点击、输入、截图、开关标签，全程不抢焦点。",
   "minimum_chrome_version": "116",
   "permissions": [
     "alarms",
     "contextMenus",
     "debugger",
+    "downloads",
+    "downloads.ui",
     "nativeMessaging",
     "scripting",
     "sidePanel",
@@ -62,5 +64,6 @@
   "side_panel": {
     "default_path": "sidepanel.html"
   },
-  "permissionsVersion": 3
+  "permissionsVersion": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApja6S4g/L56sAYpZrEQCXIxLRC1Yt3JSgykDI77Z5x3ZjtLyXd1CFMcLlm7ij4+YgtNkF6rAtaoDcrSewsk2aUs5GyhXgD054nV4vRzFxayciamwzDtr9UbntssJvbX4t/oUeHicRCUoiEYuWu0uL1OoX8403G6x/HCUtseXcOvjhPWw/a20rOT5+/xzvvOeD2ITZVtTUycWKchA/Ju2A4vTvoQ4KBZJZPk6HeuyctFys8Jve3Nx+gLgKdzrKR/hQX5U3HTtOqJfL7kB6VSeVCy6hg3XiIfF42s/84HUCfoNd/0obqL+WfgZUBk40DjmdhFlHO3vkz7vjFwgWhiTvQIDAQAB"
 }

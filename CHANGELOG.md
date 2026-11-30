@@ -5,6 +5,158 @@
 
 ---
 
+## [2.9.1] — 2026-12-01
+
+修三个会让插件「看起来没反应」的问题。
+
+### 修复
+
+- **Service Worker 注册失败** — 加拟人化代码时把 `cmdTabMouse` 写成了
+  `cmdMouseMove`，handlers 求值时抛 `ReferenceError`，整个 SW 挂掉，
+  `connectNative()` 从未执行，桥永远显示 `connections: 0`。
+  新增 `test/sw-load.mjs`：用 chrome stub 真跑一遍 SW 顶层代码，这类错误在提交前就能发现。
+- **native host 被反复误杀** — 桥判定「15 秒没收到扩展能力清单 = 孤儿」并 close，
+  但 MV3 SW 空闲 30 秒就回收，导致 native host 活了 15 秒就被杀、无限循环。
+  graceMs 放宽到 90 秒，且 `brand=NativeHost` 有父进程时直接跳过。
+- **重连用 setTimeout 会丢** — MV3 SW 回收后定时器消失，永不重连。
+  改用 `chrome.alarms` 看门狗（30 秒周期，浏览器级持久化）。
+
+### 加固
+
+- **扩展 ID 固定** — manifest 加 `key`，以后改代码/换路径 ID 都不变。
+  这之前是 native messaging 被拒（ID 与 `allowed_origins` 不匹配）的根因。
+- **`allowed_origins` 覆盖所有可能 ID**，无论 Chrome 用哪个都能连。
+
+### 新增
+
+- **拟人化输入**（默认关闭）：Bézier 鼠标轨迹、逐字符打字（3% 打错重打）、
+  惯性滚动。`human: true` 开启，代价是一次点击 300~800ms。
+- **Actionability 检查**：点之前确认元素可见/可用/稳定/未被遮挡，
+  `strict: true` 时被遮挡直接报 `not_actionable` 并说明被谁遮住。
+- **CDP 命令预算**：每 tab 记滑动窗口，3 秒内超 40 条标 warn（防命令风暴被行为分析盯上）。
+
+### 数字
+
+- 工具 43 个，扩展命令 54 条
+- 测试 723 项
+
+---
+
+## [2.9.0] — 2026-11-29
+
+这一版把「浏览器里那些读不到的数据」和「点了没反应的下载」一起解决了。
+
+### 新增：5 个在线表格适配器
+
+Canvas 渲染的表格（腾讯文档、飞书多维表格、企业微信智能表格）DOM 里一个格都没有，
+之前完全读不到。现在走各家内部数据 API：
+
+| 适配器 | 数据路径 | 实测 |
+|---|---|---|
+| `wecom-smartsheet` | React container → `editor.getCurrentTable()` | 1965 条 |
+| `feishu-bitable` | `faster-view` fiber → `renderer.getActiveTable()` | 387 条 |
+| `tencent-docs` | `SpreadsheetApp.workbook.cellDataGrid` | 148 行 × 8 列 |
+| `luckysheet` | `window.luckysheet` | 通用 |
+| `handsontable` | `hotInstance` | 通用 |
+| `ag-grid` | `__agComponent` | 通用 |
+| `html-table` | DOM `<table>` | 通用 |
+
+配套两个工具：
+
+- **`browser_sheet_probe`** — 认表格类型，告诉你能读什么
+- **`browser_sheet_read`** — 分层读取，`mode: meta / rows / aggregate`，
+  支持 `fields` 选列、`where` 筛选、`aggregate` 分组汇总
+
+关键修复：`fieldsMap` 是 `Map` 实例不是普通对象；腾讯文档的值是 `{key, value}`
+多层包裹；企微的选项字段返回的是选项 ID 要查 `property.options` 转文字。
+
+### 新增：虚拟列表 + 懒加载
+
+虚拟列表不靠原生 overflow 滚动，设 `scrollTop` 无效。
+
+- **`browser_scroll_probe`** — 探测容器类型（native / virtual）
+- **`browser_wheel`** — 派发真实 wheel 事件
+- **`browser_scroll_until`** — 循环滚动直到目标出现，自动等渲染
+
+### 新增：Shadow DOM 穿透
+
+`document.querySelectorAll` 进不了 shadow root。
+
+改成递归遍历 + 用 `window.__dshRefMap` 存真实元素引用（Map 不受 shadow 边界限制）。
+5 份 `resolveRef` 全部改为「先查 Map，再退回 querySelector」。
+
+### 新增：跨域 iframe
+
+- **`browser_frames`** — CDP `Page.getFrameTree` 列出所有 frame（含跨域）
+- **`browser_click_at`** — CDP `Input.dispatchMouseEvent` 按坐标点击，能穿 iframe 边界
+
+### 新增：长任务轮询（绕开 CDP 8 秒硬限）
+
+实测 Chrome 的 `Runtime.evaluate` + `awaitPromise` 在 **6~8 秒必断**：
+
+```
+sleep 3s → OK
+sleep 5s → OK
+sleep 8s → FAIL  (Detached while handling command)
+```
+
+这是 Chrome 内部限制，调大我们的 timeout 完全无效。
+
+所以把长活拆成「启动 + 轮询」：
+
+- **`browser_task_start`** — 页面自己跑，立刻返回 taskId
+- **`browser_task_poll`** — 短命令查进度，不受硬限影响
+
+### 新增：下载控制（静默保存）
+
+浏览器的「新建下载任务」弹窗是 chrome 层 UI，页面里的 `a[download]`
+和 `showSaveFilePicker()` 都绕不过。
+
+- **`browser_download_save`** — `chrome.downloads.download({ saveAs: false })` 静默保存
+- **`browser_download_list`** — 查下载记录和真实路径
+- **`browser_download_ui`** — 开关下载 UI，**带 TTL 自动恢复**
+
+可控性设计：
+- 不默认关 UI（会影响用户其他下载）
+- 关的时候带 TTL（默认 5 分钟），到期自动开回来
+- 所有操作留审计日志
+
+新增权限：`downloads`、`downloads.ui`
+
+### 修复：CDP 断连自愈
+
+`Detached while handling command` 是常态中断（导航 / DevTools 抢占 / SW 回收）。
+
+三层防御：
+1. **错误分类** — 区分可重试 / 目标已消失
+2. **自动重连** — detach 后重新 attach + 重放原操作
+3. **SW 保活** — 有租约时 24 秒心跳，防 MV3 回收
+
+`Runtime.evaluate` 加 25 秒超时（低于 SW 30 秒回收线）。
+
+### 修复：`browser_snapshot` 崩溃
+
+改 Shadow DOM 时删掉了 `candidates` 变量，但 `costMs` 那行还在引用，
+导致所有快照报 `candidates is not defined`。
+
+### 修复：`browser_find_click` 从来没工作过
+
+`pageFindElements` 引用了顶层的 `matchScore` / `normText`，
+但 `executeScript` 注入只带函数自己的源码，外部符号全是 undefined。
+
+同一个坑还踩了 `resolveRef`。所有 `pageXxx` 函数现在都自包含，
+`test/selfcontained.mjs` 专门守这条。
+
+### 数字
+
+- 工具数：34 → **37**
+- 扩展命令：47 → **51**
+- 测试断言：380 → **620**
+- 新增测试文件：`scrolling.mjs` / `shadow.mjs` / `sheets.mjs` /
+  `cdp-reliability.mjs` / `download.mjs`
+
+---
+
 ## [2.3.1] — 2026-11-23
 
 首个公开版本。

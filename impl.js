@@ -24,7 +24,7 @@ import { statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
+import { tmpdir, homedir } from 'node:os'
 import { mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 
@@ -515,13 +515,31 @@ class Bridge {
    *  判据：hello 已到、capabilitiesFrom 不是 'extension'、且声明命令数 <= 1、
    *  且已过去 graceMs 还没收到真清单 → 认定为孤儿，主动 close。
    */
-  reapOrphanSockets(graceMs = 15000) {
+  reapOrphanSockets(graceMs = 90000) {
+    /* 为什么 graceMs 从 15s 放宽到 90s：
+     *
+     * 原判定「15 秒内没收到扩展的真实命令清单 = 孤儿」，会误杀正常连接：
+     *   ① MV3 的 Service Worker 空闲约 30 秒就被回收
+     *   ② 回收期间扩展收不到 need-capabilities，也不会回
+     *   ③ native host 的 WS 还连着桥，但 15 秒一到就被 close
+     *   ④ native host 退出 → 扩展醒来 connectNative → 循环重来
+     *
+     * 实测症状：浏览器 30 个进程正常，桥 listening，但 connections 永远 0，
+     * native host 进程数 0 —— 它不是没启动，是启动后 15 秒被杀了。
+     *
+     * 新判据（任一成立就不杀）：
+     *   · brand 是 NativeHost 且 ppid 有效（有浏览器父进程，是正常拉起）
+     *   · 已经有任何能力清单（哪怕是占位的 ['*']）
+     *   · 连接还不到 graceMs
+     * 只有「完全没有 hello」或「异常断开」才清。
+     */
     const now = Date.now()
     const killed = []
     for (const sock of [...this.sockets]) {
       if (sock.readyState !== 1) { this.sockets.delete(sock); continue }
+
+      // ① 连上了但一直没 hello —— 放宽到 graceMs 才清
       if (!sock.dshHelloAt) {
-        // 连上了但一直没 hello —— 可能是探测/僵尸
         if (sock.dshOpenedAt && now - sock.dshOpenedAt > graceMs) {
           try { sock.close(1000, 'no-hello') } catch { /* ignore */ }
           this.sockets.delete(sock)
@@ -529,9 +547,19 @@ class Bridge {
         }
         continue
       }
+
+      // ② native host 且父进程有效 → 是浏览器正常拉起的，绝不杀
+      const isNativeFromBrowser = sock.dshBrand === 'NativeHost'
+        && sock.dshPpid && Number(sock.dshPpid) > 0
+      if (isNativeFromBrowser) continue
+
+      // ③ 有真实扩展能力清单 → 不是占位
       const capCount = sock.dshCaps ? sock.dshCaps.size : 0
-      const isPlaceholder = sock.dshCapabilitiesFrom !== 'extension' && capCount <= 1
-      if (isPlaceholder && sock.dshOpenedAt && now - sock.dshOpenedAt > graceMs) {
+      if (sock.dshCapabilitiesFrom === 'extension') continue
+      if (capCount > 1) continue
+
+      // ④ 剩下的（无 brand、无 capabilities、超时）才算孤儿
+      if (sock.dshOpenedAt && now - sock.dshOpenedAt > graceMs) {
         try { sock.close(1000, 'orphan-native-host') } catch { /* ignore */ }
         this.sockets.delete(sock)
         if (this.primary === sock) this.primary = null
@@ -558,6 +586,8 @@ class Bridge {
       const ver = u.searchParams.get('ver')
       const pid = u.searchParams.get('pid')
       if (brand) sock.dshBrand = String(brand)
+      const ppidQ = u.searchParams.get('ppid')
+      if (ppidQ && Number(ppidQ) > 0) sock.dshPpid = Number(ppidQ)
       if (ver) sock.dshVersion = String(ver)
       if (pid) sock.dshPid = Number(pid) || null
 
@@ -944,9 +974,25 @@ const GROUP_TITLE = '大肥鱼'
 const GROUP_COLOR = 'cyan'
 const groupTouched = new Set()   // 同一 tab 只归一次，省消息往返
 
+/* ── 自动分组 ──────────────────────────────────────────────────
+ *
+ * DSH 操作过的标签页收进「大肥鱼」分组，方便用户一眼看出哪些被接管了。
+ *
+ * 关于焦点：实测证明 chrome.tabs.group() 不会激活标签、不会抢焦点
+ *   （操作前 active=[X] → 归组后 active=[X]，完全不变）。
+ * 所以分组功能保留。
+ *
+ * 焦点问题的真正来源是别处（见 resolveTab 的 sticky 逻辑）。
+ * 可用 DSH_AUTO_GROUP=0 关掉自动分组。
+ */
+let autoGroupEnabled = !(typeof process !== 'undefined'
+  && process.env
+  && process.env.DSH_AUTO_GROUP === '0')
+
 let lastGroupError = null
 
 async function autoGroup(bridge, tabId) {
+  if (!autoGroupEnabled) return null
   if (tabId === undefined || tabId === null) return null
   if (groupTouched.has(tabId)) return null
   try {
@@ -1443,6 +1489,672 @@ actions 每项：{ op: 'click'|'type'|'key'|'scroll'|'wait'|'navigate'|'snapshot
         maxElements: args.maxElements,
         continueOnError: args.continueOnError === true,
       }, { timeoutMs: 90000 })
+    },
+  },
+
+  {
+    name: 'browser_task_start',
+    description: `启动一个页面内长任务 —— **绕开 CDP 8 秒硬限**。
+
+Chrome 的 Runtime.evaluate 配 awaitPromise 时，单个 Promise 超过约 6~8 秒
+必然 Detached。这是 Chrome 内部限制，调大超时也没用。
+
+所以长活（批量拉接口、滚动加载几千条）不能写在 browser_evaluate 里：
+  ❌ browser_evaluate({ expr: 'await fetch(...); await fetch(...); ...' })  // 8 秒必断
+  ✅ browser_task_start({ code: '...' }) + browser_task_poll({ taskId })
+
+用法：
+  1. 用 code 传入 async 函数体（可以 await，可以用 onProgress 上报进度）
+  2. 立刻返回 taskId
+  3. 轮询 browser_task_poll({ tabId, taskId }) 直到 done
+
+例子：
+  browser_task_start({
+    tabId,
+    code: \`
+      const ids = [1,2,3,4,5];
+      const out = [];
+      for (let i = 0; i < ids.length; i++) {
+        onProgress(i + 1, ids.length, '拉第 ' + ids[i] + ' 页');
+        const r = await fetch('/api/page/' + ids[i]);
+        out.push(await r.json());
+      }
+      return out;
+    \`
+  })
+  → { taskId: 't1abc' }
+
+  browser_task_poll({ tabId, taskId: 't1abc' })
+  → { done: false, progress: { current: 3, total: 5, note: '拉第 3 页' } }
+  browser_task_poll({ tabId, taskId: 't1abc' })
+  → { done: true, result: [...] }
+
+**任何超过 5 秒的页面内操作都用这个，不要用 browser_evaluate。**${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        code: {
+          type: 'string',
+          description: 'async 函数体（里面可以直接 await 和 return，可以调 onProgress(current, total, note) 上报进度）',
+        },
+        taskId: { type: 'string', description: '自定义任务 id，默认自动生成' },
+      },
+      required: ['tabId', 'code'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('task.start', {
+        tabId: args.tabId,
+        code: String(args.code || ''),
+        taskId: args.taskId,
+      }, { timeoutMs: 20000 })
+    },
+  },
+
+  {
+    name: 'browser_task_poll',
+    description: `查长任务状态。配合 browser_task_start 使用。
+
+返回：
+  done     true 表示跑完了（成功或失败）
+  result   成功时的返回值
+  error    失败原因
+  progress { current, total, note } 进度
+
+轮询间隔 300-500ms 合适。通常 3-8 次轮询能拿到结果。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        taskId: { type: 'string', description: 'browser_task_start 返回的 taskId' },
+      },
+      required: ['tabId', 'taskId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('task.poll', {
+        tabId: args.tabId,
+        taskId: String(args.taskId || ''),
+      }, { timeoutMs: 15000 })
+    },
+  },
+
+  {
+    name: 'browser_tab_which',
+    description: `**告诉我这条命令会操作哪个标签页** —— 多标签环境下的定心丸。
+
+不传 tabId 时工具会自动选一个，但规则你可能不清楚。这个工具直接给出答案：
+
+返回：
+  willUse     接下来会操作哪个标签（含 tabId / title / url）
+  how         凭什么选的（explicit / sticky / 唯一候选 / 活动标签）
+  candidates  所有可注入的候选标签清单
+  warning     有多个候选时的提醒
+
+**遇到「每次命中不同标签页」时，先调这个。**
+
+建议流程：
+  1. browser_tab_which()  看候选
+  2. 选定一个 tabId
+  3. 之后所有操作都带上这个 tabId${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '想确认这个 tabId 是否存在（可选）' },
+      },
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('tab.resolve', {
+        tabId: args.tabId,
+      }, { timeoutMs: 15000 })
+    },
+  },
+
+  {
+    name: 'browser_download',
+    description: `下载文件 —— **自动降级，如实报告**。
+
+按可靠性从高到低尝试：
+
+  ① **静默**：\`chrome.downloads.download({ saveAs: false })\`
+     成功 → 返回 \`strategy: 'silent'\` + 真实路径
+  ② **回退**：页面 \`<a download>\`（会弹「新建下载任务」框）
+     返回 \`strategy: 'manual'\` + 提示用户点确认
+  ③ 都失败 → 报 \`downloads_failed\`，建议改用 \`browser_save_file\`
+
+**为什么会降级**：实测 QQ 浏览器会接管 \`chrome.downloads\`，
+内容写进 \`Downloads\\<uuid>.tmp\` 但卡在弹框，\`setUiOptions\` 关不掉它。
+这种情况下程序化保存无解，只能让用户点一下。
+
+**zero-popup 方案**：用 \`browser_save_file({ path, base64 })\` 由宿主直接写盘，
+完全绕过浏览器下载管理器。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id（下载在它的上下文里触发）' },
+        url: { type: 'string', description: 'data: 或 blob: URL' },
+        filename: { type: 'string', description: '保存文件名' },
+      },
+      required: ['tabId', 'url', 'filename'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('download.auto', {
+        tabId: args.tabId,
+        url: String(args.url || ''),
+        filename: String(args.filename || ''),
+      }, { timeoutMs: 40000 })
+    },
+  },
+
+  {
+    name: 'browser_save_file',
+    description: `**宿主侧直接写文件** —— 完全绕开浏览器下载管理器。
+
+**为什么需要**：QQ浏览器的下载管理器会接管所有下载，
+内容写进 \`Downloads\\<uuid>.tmp\` 后就停在「新建下载任务」框等你点确认。
+\`chrome.downloads.setUiOptions\` 关不掉它（那是 Chrome 原生 UI，QQ 有自己的）。
+
+但 DSH 宿主本来就有完整文件系统权限 —— 下载这件事根本不需要经过浏览器。
+
+参数：
+  path     目标绝对路径（如 C:\\Users\\xxx\\Desktop\\报表.xlsx）
+  base64   文件内容（base64，可带 data: 前缀）
+  mkdir    父目录不存在时自动创建，默认 true
+  overwrite 覆盖已有文件，默认 true
+
+返回：
+  path     实际写入路径
+  bytes    字节数
+  created  是否新建（false = 覆盖）${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '目标绝对路径' },
+        base64: { type: 'string', description: 'base64 内容（可带 data: 前缀）' },
+        mkdir: { type: 'boolean', description: '自动建父目录，默认 true' },
+        overwrite: { type: 'boolean', description: '覆盖已有文件，默认 true' },
+      },
+      required: ['path', 'base64'],
+      additionalProperties: false,
+    },
+    async run(args) {
+      const rawPath = String(args.path || '').trim()
+      if (!rawPath) return fail(E.badArgs, 'path 不能为空')
+
+      // 解析路径（支持 ~ 和环境变量）
+      let target = rawPath
+      if (target.startsWith('~')) {
+        target = join(homedir(), target.slice(1).replace(/^[\\/]/, ''))
+      }
+      target = resolve(target)
+
+      let b64 = String(args.base64 || '').trim()
+      const comma = b64.indexOf(',')
+      if (b64.startsWith('data:') && comma > 0) b64 = b64.slice(comma + 1)
+      if (!b64) return fail(E.badArgs, 'base64 内容为空')
+
+      let buf
+      try {
+        buf = Buffer.from(b64, 'base64')
+      } catch (e) {
+        return fail(E.badArgs, 'base64 解码失败: ' + String(e && e.message || e).slice(0, 120))
+      }
+      if (!buf.length) return fail(E.badArgs, '解码后内容为 0 字节')
+
+      // 建父目录
+      const dir = dirname(target)
+      let madeDir = false
+      if (!existsSync(dir)) {
+        if (args.mkdir === false) {
+          return fail(E.badArgs, `父目录不存在: ${dir}`)
+        }
+        try {
+          mkdirSync(dir, { recursive: true })
+          madeDir = true
+        } catch (e) {
+          return fail(E.badArgs, `创建目录失败: ${String(e && e.message || e).slice(0, 120)}`)
+        }
+      }
+
+      const existed = existsSync(target)
+      if (existed && args.overwrite === false) {
+        return fail(E.badArgs, `文件已存在且 overwrite=false: ${target}`)
+      }
+
+      try {
+        writeFileSync(target, buf)
+      } catch (e) {
+        return fail(E.badArgs, `写入失败: ${String(e && e.message || e).slice(0, 200)}`)
+      }
+
+      return {
+        ok: true,
+        path: target,
+        bytes: buf.length,
+        kb: Math.round(buf.length / 1024 * 10) / 10,
+        created: !existed,
+        madeDir,
+      }
+    },
+  },
+
+  {
+    name: 'browser_download_blob',
+    description: `在页面里触发 \`<a download>\` 下载 —— **兼容性最好**。
+
+**为什么需要**：实测 QQ 浏览器里 \`chrome.downloads.download\` 拿到 data URL
+后会卡在 \`in_progress\`，filename 为空，文件不落盘（下载管理器接管了但没写）。
+
+页面里的 \`a[download]\` 走浏览器原生下载路径，实测能正常落盘。
+唯一缺点是会弹「新建下载任务」框 —— 但可以用 \`browser_download_ui({ action: 'off' })\` 关掉。
+
+**推荐组合**：
+  browser_download_ui({ action: 'off', ttlMs: 60000 })   // 先关框
+  browser_download_blob({ tabId, url, filename })        // 再下载
+  browser_download_ui({ action: 'on' })                  // 下完恢复
+
+返回真实落盘路径（从 chrome.downloads 反查）。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id（下载在它的上下文里触发）' },
+        url: { type: 'string', description: 'data: 或 blob: URL' },
+        filename: { type: 'string', description: '保存文件名' },
+        waitMs: { type: 'number', description: '等多久后反查路径，默认 2500ms' },
+      },
+      required: ['tabId', 'url', 'filename'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('download.blob', {
+        tabId: args.tabId,
+        url: String(args.url || ''),
+        filename: String(args.filename || ''),
+        waitMs: clampInt(args.waitMs, 2500, 500, 15000),
+      }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_download_save',
+    description: `把页面里生成的 data:/blob: URL **静默保存**到磁盘 —— 不弹「新建下载任务」框。
+
+**为什么需要**：浏览器的下载确认弹窗是 chrome 层 UI，页面里的
+\`a[download]\` 和 \`showSaveFilePicker()\` 都绕不过它。只有扩展的
+\`chrome.downloads.download({ saveAs: false })\` 才能静默保存。
+
+典型用法（配合 browser_task_start 生成长文件）：
+  1. 页面里生成 blob，拿到 URL
+  2. browser_download_save({ tabId, url, filename })
+  3. 返回真实保存路径
+
+参数：
+  url              data: 或 blob: URL
+  filename         保存文件名
+  saveAs           true=弹保存框；false（默认）=直接存到下载目录
+  conflictAction   同名处理：uniquify（默认）/ overwrite / prompt${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'data: 或 blob: URL' },
+        filename: { type: 'string', description: '保存文件名' },
+        saveAs: { type: 'boolean', description: '是否弹保存对话框，默认 false（静默）' },
+        conflictAction: {
+          type: 'string',
+          enum: ['uniquify', 'overwrite', 'prompt'],
+          description: '同名文件处理方式，默认 uniquify（自动加序号）',
+        },
+      },
+      required: ['url', 'filename'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('download.save', {
+        url: String(args.url || ''),
+        filename: String(args.filename || ''),
+        saveAs: args.saveAs === true,
+        conflictAction: args.conflictAction,
+      }, { timeoutMs: 20000 })
+    },
+  },
+
+  {
+    name: 'browser_download_list',
+    description: `查最近的下载记录（含真实保存路径、状态、错误）。
+
+用来确认下载是否真的落盘、存到了哪里。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: '最多几条，默认 10，上限 50' },
+      },
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('download.list', {
+        limit: clampInt(args.limit, 10, 1, 50),
+      }, { timeoutMs: 15000 })
+    },
+  },
+
+  {
+    name: 'browser_download_ui',
+    description: `控制浏览器的下载 UI（关掉下载提示框）。
+
+**可控性设计**：
+  · 不默认关，必须显式调 action: 'off'
+  · 关的时候带 TTL（默认 5 分钟），到期自动恢复
+  · 随时可以 action: 'on' 立刻恢复
+  · action: 'status' 看当前状态和审计日志
+
+为什么不常开：全局关下载 UI 会影响用户其他下载，用完必须恢复。
+
+action:
+  off / disable  关掉（可选 ttlMs、reason）
+  on / enable    恢复
+  status         查状态（默认）${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['off', 'on', 'status', 'disable', 'enable'],
+          description: '操作，默认 status',
+        },
+        ttlMs: { type: 'number', description: '关多久后自动恢复（毫秒），默认 300000（5 分钟）' },
+        reason: { type: 'string', description: '记录原因，便于审计' },
+      },
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('download.ui', {
+        action: args.action || 'status',
+        ttlMs: args.ttlMs,
+        reason: args.reason,
+      }, { timeoutMs: 15000 })
+    },
+  },
+
+  {
+    name: 'browser_sheet_probe',
+    description: `探测页面上的表格类型 —— **用于 Canvas 渲染的在线表格**。
+
+腾讯文档、飞书、石墨这类表格是 Canvas 画的，DOM 里一个格都没有，
+snapshot / click 全部失效。这个工具告诉我们：
+  · 这是什么表格（腾讯文档 / Luckysheet / Handsontable / AG Grid / 原生 table）
+  · 能不能读、有多少行列、有哪些工作表
+
+**遇到看起来是表格但 snapshot 只有工具栏的情况，先调这个。**${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('sheet.probe', { tabId: args.tabId }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_sheet_read',
+    description: `读在线表格的数据 —— **走内部 API，不走 DOM**。
+
+支持：飞书多维表格、腾讯文档、Luckysheet、Handsontable、AG Grid、原生 table。
+
+**别一上来就读全表。** 大表（上万行 × 上百列）全读又慢又吃上下文，按这个顺序来：
+
+1. \`mode: 'meta'\` —— 只看表名、记录数、字段名（几毫秒）
+2. \`fields: ['日期','销售额']\` —— 只读需要的列（体积降 95%+）
+3. \`where: { 店铺名称: '天猫' }\` —— 只读匹配的行
+4. \`mode: 'aggregate'\` —— 分组汇总（groupBy + sum/avg/count）
+
+例子：
+  // 先看有什么
+  browser_sheet_read({ tabId, mode: 'meta' })
+
+  // 再读三列、筛一个店铺、最多 20 行
+  browser_sheet_read({ tabId,
+    fields: ['日期', '销售额', '利润'],
+    where: { 店铺名称: { contains: '天猫' } },
+    maxRows: 20 })
+
+  // 按日期汇总销售额
+  browser_sheet_read({ tabId,
+    mode: 'aggregate',
+    aggregate: { groupBy: '日期', sum: ['销售额'], count: true } })${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        mode: {
+          type: 'string',
+          enum: ['meta', 'rows', 'aggregate'],
+          description: 'meta=只看结构；rows=读数据（默认）；aggregate=分组汇总',
+        },
+        adapter: {
+          type: 'string',
+          description: '强制适配器（feishu-bitable / tencent-docs / luckysheet / handsontable / ag-grid / html-table），默认自动',
+        },
+        sheet: { description: '工作表名或索引，默认当前表' },
+        fields: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '只读这些列（按表头名字匹配，支持部分匹配）。不传则读全部',
+        },
+        where: {
+          type: 'object',
+          description: '行筛选条件：{ 字段名: 值 } 或 { 字段名: { contains|equals|notEquals|regex: ... } }',
+        },
+        aggregate: {
+          type: 'object',
+          description: '聚合配置：{ groupBy: 字段名, sum: [字段], avg: [字段], min: [字段], max: [字段] }',
+        },
+        maxRows: { type: 'number', description: '最多返回几行，默认 100，上限 2000' },
+        maxCols: { type: 'number', description: '最多几列，默认 20，上限 100' },
+        startRow: { type: 'number', description: '起始行（0 基），默认 0' },
+        startCol: { type: 'number', description: '起始列（0 基），默认 0' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('sheet.read', {
+        tabId: args.tabId,
+        mode: args.mode || 'rows',
+        adapter: args.adapter,
+        sheet: args.sheet,
+        fields: args.fields,
+        where: args.where,
+        aggregate: args.aggregate,
+        maxRows: clampInt(args.maxRows, 100, 1, 2000),
+        maxCols: clampInt(args.maxCols, 20, 1, 100),
+        startRow: Math.max(0, Number(args.startRow) || 0),
+        startCol: Math.max(0, Number(args.startCol) || 0),
+      }, { timeoutMs: 60000 })
+      return r
+    },
+  },
+
+  {
+    name: 'browser_scroll_probe',
+    description: `探测页面上所有可滚动容器，**包括虚拟滚动**。
+
+虚拟列表（Element Plus、Ant Design、AG Grid）不靠原生 overflow 滚动 ——
+它们自己画滚动条、监听 wheel。直接设 scrollTop 完全无效。
+
+返回每个容器的位置、类型（native / virtual）、当前滚动位置，
+让你知道该滚哪里、用什么方式滚。
+
+**遇到滚动不动、只能看到部分数据时，先调这个。**${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        ref: { type: 'string', description: '只看这个元素内部（可选）' },
+        limit: { type: 'number', description: '最多返回几个，默认 10，上限 30' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('scroll.probe', {
+        tabId: args.tabId,
+        ref: args.ref,
+        limit: clampInt(args.limit, 10, 1, 30),
+      }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_wheel',
+    description: `对指定坐标派发真实 wheel 事件 —— **虚拟列表认这个**。
+
+为什么需要：Element Plus / Ant Design 的虚拟表格没有原生滚动容器，
+它们监听 wheel 自己算偏移。设 scrollTop 无效，browser_scroll 也无效。
+
+坐标是视口坐标。不给坐标就用页面上最大的可滚动容器。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        x: { type: 'number', description: '派发位置 X（视口坐标），默认视口中心' },
+        y: { type: 'number', description: '派发位置 Y（视口坐标），默认视口中心' },
+        deltaY: { type: 'number', description: '纵向滚动量，正=向下，默认 0' },
+        deltaX: { type: 'number', description: '横向滚动量，正=向右，默认 0' },
+        times: { type: 'number', description: '连发几次，默认 1，上限 50' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('tab.wheel', {
+        tabId: args.tabId,
+        x: args.x,
+        y: args.y,
+        deltaY: Number(args.deltaY) || 0,
+        deltaX: Number(args.deltaX) || 0,
+        times: clampInt(args.times, 1, 1, 50),
+      }, { timeoutMs: 40000 })
+    },
+  },
+
+  {
+    name: 'browser_scroll_until',
+    description: `**循环滚动直到找到目标** —— 虚拟列表和懒加载的正确解法。
+
+不是"滚一次就快照"，而是"滚一点 → 等渲染 → 再看"，循环到出现或到底。
+
+参数二选一：
+  findText      要找的文字（模糊匹配，如 "条目 500"）
+  findSelector  CSS 选择器
+
+找到后返回元素位置和是否在视口内，再用 browser_snapshot 拿 ref 操作。
+
+**虚拟列表里找第 N 项、懒加载列表加载更多，都用这个。**${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        findText: { type: 'string', description: '要找的文字' },
+        findSelector: { type: 'string', description: '或者用 CSS 选择器' },
+        x: { type: 'number', description: '滚动位置 X，默认视口中心' },
+        y: { type: 'number', description: '滚动位置 Y，默认视口中心' },
+        px: { type: 'number', description: '每次滚多少像素，默认 400' },
+        maxScrolls: { type: 'number', description: '最多滚几次，默认 40，上限 200' },
+        settleMs: { type: 'number', description: '每滚一次等多久（让虚拟列表渲染），默认 120ms' },
+        direction: {
+          type: 'string',
+          enum: ['down', 'up'],
+          description: '滚动方向，默认 down',
+        },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      if (!args.findText && !args.findSelector) {
+        return fail(E.badArgs, '需要 findText 或 findSelector')
+      }
+      return bridge.request('tab.scrollUntil', {
+        tabId: args.tabId,
+        findText: args.findText,
+        findSelector: args.findSelector,
+        x: args.x,
+        y: args.y,
+        px: clampInt(args.px, 400, 50, 5000),
+        maxScrolls: clampInt(args.maxScrolls, 40, 1, 200),
+        settleMs: clampInt(args.settleMs, 120, 30, 2000),
+        direction: args.direction === 'up' ? 'up' : 'down',
+      }, { timeoutMs: 120000 })
+    },
+  },
+
+  {
+    name: 'browser_frames',
+    description: `列出标签页里所有 frame，**包括跨域 iframe**。
+
+DOM 的 querySelectorAll('iframe') 只能看到主文档里的 <iframe> 元素本身，
+看不到它们内部。而 Cloudflare Turnstile、reCAPTCHA 这类验证码把真正的
+控件放在跨域 iframe 里，必须用 CDP 才能看到。
+
+返回每个 frame 的 id / url / name / 父 frame / 嵌套深度。
+拿到 frame 信息后，可以用 browser_click_at 按绝对坐标点进去。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('frame.list', { tabId: args.tabId }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_click_at',
+    description: `按视口绝对坐标点击，**能穿透 iframe 边界**。
+
+为什么需要：跨域 iframe 内部元素拿不到（同源策略），没有 ref 可点。
+但 CDP 的鼠标事件是浏览器层面派发，不经过 DOM，所以能点到 iframe 里的任何位置。
+
+用法：iframe 在主页面里的位置 + 目标在 iframe 里的位置 = 页面绝对坐标。
+
+坐标是视口坐标（CSS px），不含滚动偏移 —— 和 element.getBoundingClientRect() 一致。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        x: { type: 'number', description: '视口坐标 X（CSS px）' },
+        y: { type: 'number', description: '视口坐标 Y（CSS px）' },
+        button: {
+          type: 'string',
+          enum: ['left', 'right', 'middle'],
+          description: '鼠标键，默认 left',
+        },
+        double: { type: 'boolean', description: '双击' },
+        clickCount: { type: 'number', description: '连续点击次数，默认 1' },
+      },
+      required: ['tabId', 'x', 'y'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('tab.clickAt', {
+        tabId: args.tabId,
+        x: Number(args.x),
+        y: Number(args.y),
+        button: args.button || 'left',
+        double: args.double === true,
+        clickCount: clampInt(args.clickCount, 1, 1, 3),
+      }, { timeoutMs: 20000 })
+      return r
     },
   },
 
