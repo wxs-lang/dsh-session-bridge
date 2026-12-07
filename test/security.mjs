@@ -25,7 +25,7 @@ const require = createRequire(import.meta.url)
 const { WebSocket } = require('ws')
 const { Bridge } = _internals
 
-const PORT = 39478 + Math.floor(Math.random() * 10)
+const PORT = 39478 + Math.floor(Math.random() * 200)
 const quiet = { info() {}, warn() {}, debug() {} }
 
 let pass = 0

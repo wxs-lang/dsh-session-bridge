@@ -5,6 +5,225 @@
 
 ---
 
+## [2.11.0] — 2026-12-07
+
+三处改动，全部来自一次真实的 NAS 运维：给群晖 DSM 加 SSH 公钥、开 22 端口。
+那天在网页上要关 5 个层叠弹窗、要在两个同名元素里选对一个、点完之后不知道点到了什么，
+每件事都靠截图猜，绕了一个多小时。
+
+### 新增
+
+**`landedOn` —— 点击结果告诉你实际命中了什么**
+
+以前 `browser_click` 只返回 `clicked: { hit: "ref" }`，点歪了也看不出来。
+
+现在多一个字段：
+
+```json
+"landedOn": {
+  "tag": "button",
+  "id": "btnA",
+  "cls": "x-btn-text",
+  "text": "应用",
+  "relation": "other"
+}
+```
+
+`relation` 是 `self` / `child` / `ancestor` / `other`。点偏时附 `chain`（命中元素的
+祖先链，最多 4 层），一眼能看出真正的可点元素在哪一层。
+
+链接导航型点击（异步 `setTimeout` 里触发）走的是 `deferred` 分支，以前这个分支
+直接 return，连 `clicked` 都拿不到，现在同样带 `landedOn` —— 这类最容易被遮罩挡住
+却以为点到了。
+
+**`browser_dialogs` —— 一次处理所有弹窗**
+
+```js
+browser_dialogs({ tabId, action: 'list' })              // 全部列出
+browser_dialogs({ tabId, action: 'close' })             // 全关
+browser_dialogs({ tabId, action: 'close', only: '防火墙' })  // 只关匹配的
+browser_dialogs({ tabId, action: 'close', keep: '上传' })    // 保留匹配的
+```
+
+`list` 给出每个弹窗的标题文本、类名、id、位置、z-index，以及里面每个按钮的文字和坐标。
+自动去重：外层 wrap 与内层 dialog 只留内层。
+
+关闭按三级降级：ExtJS `Ext.getCmp(id).destroy()` → 点「取消/关闭/忽略/否」这类安全按钮
+→ DOM 移除。不会去点「确定/保存」，避免误提交。
+
+选择器覆盖 ExtJS、Element UI、Ant Design、Arco、Vuetify，加上
+`modal/dialog/popup/overlay/mask/scrim/backdrop` 通用类名，以及
+`position:fixed` + `z-index` 的兜底匹配。
+
+**`visible` + `nameIndex` —— 同名元素分得清**
+
+DSM 的「任务计划」在 DOM 里有两份，一份 `rect` 全 0（隐藏的菜单副本），一份是真按钮。
+以前只给 bounds，看不出哪个是隐藏的。
+
+现在每个元素带 `visible`：computed style 的 `display`/`visibility`/`opacity`，
+再加最多 8 层祖先链检查（祖先被 `display:none` 也看不见）。
+
+同名元素自动编号，可见的排前面：
+
+```
+e2-2  visible=true  nameIndex=1  nameTotal=2
+e2-3  visible=true  nameIndex=2  nameTotal=2
+```
+
+配合原有的 `ctx`（在哪个容器里）一起看，基本不会点错。
+
+### 数字
+
+- 工具 69 个，扩展命令 75 条
+- 单元/契约测试 977 项，SW 加载 11 项，新增 E2E 15 项 —— 全过
+- 完整 E2E 114/115（1 项是已知限制：`cmdTabClick` 的 CDP 路径绕过指纹找回）
+
+---
+
+## [2.10.1] — 2026-12-02
+
+补完 vs BrowserSkill 的最后六项差距。
+
+### 新增
+
+**ARIA 表格支持** —— `browser_sheet_extract` 现在自动识别三种表格：
+- 原生 `<table>`
+- `role="grid"` / `treegrid` / `table`
+- 按面积自动选（也可传 `kind` 强制）
+
+ARIA 特有处理：
+- 按 `aria-rowindex` 排序（虚拟列表会复用 DOM 节点，DOM 顺序 ≠ 逻辑顺序）
+- 拆分行拼合：固定列容器和滚动列容器靠相同 rowindex 合并
+- `aria-rowcount` / `aria-colcount` 对照完整度
+
+**人工介入精细判定** —— 探针从「只记时间戳」升级为状态机：
+- `ime_composing` 输入法组合中不打扰
+- `dragging` 拖动中不打扰
+- `editing` 持续编辑要离开才结束（不是固定 2 秒）
+- `recent_input` 单次点击后安静即可继续
+
+**部分完成识别** —— `browser_coop({ action: 'progress' })`
+读回用户改过哪些字段、当前值是什么，Agent 可跳过已完成步骤。
+
+### 数字
+
+- 工具 56 个，扩展命令 74 条
+- 测试 963 项（连跑 3 次稳定）
+
+---
+
+## [2.10.0] — 2026-12-02
+
+通读 BrowserSkill 官方文档后，补四项能力。
+
+### 新增
+
+**`browser_sheet_extract` —— 表格深度提取**
+原生 `<table>` 按 HTML 表格模型解析，补齐旧适配器丢掉的信息：
+- `columns[].headerPath` 多级表头路径（如 `["销售额","本月"]`）
+- `spans` 合并单元格（rowSpan/colSpan），被覆盖位置按官方约定置 null 而非复制值
+- `rowSources` 每行在 DOM 里的位置，便于溯源
+- `coverage.dataset_complete` **永不谎报 true** —— 只有 `incomplete` / `unknown`
+
+**`browser_read` —— 只读字段通道**
+和 `browser_eval` 分开：这是固定函数+校验参数，只读不写。
+- 字段规格：`text` / `value` / `checked` / `exists` / `attribute` / `href`
+- 密码框、银行卡、隐藏域的值不读，返回 null 并列入 `redacted`
+- 相对选择器多匹配时报 `ambiguous`，不随便挑
+- 用原生 `Node.prototype.textContent` getter，不被页面 hook 影响
+
+**输入前条件校验（`expect`）**
+给 `click` / `type` / `key` / `clickAt` / `findAndClick` / `drag` 传条件数组，
+输入前逐条校验，不满足就报 `precondition_failed` 并给出期望值/实际值，**不执行操作**。
+支持 `text` / `value` / `checked` / `exists` / `attribute` 五种条件。
+
+**统一预算**
+节点数 / 字节数 / 时间三重上限，超限报 `budget_exceeded`，不返回"看起来成功但数据不全"的结果。
+
+### 数字
+
+- 工具 56 个，扩展命令 78 条
+- 测试 930 项
+
+---
+
+## [2.9.4] — 2026-12-02
+
+独立任务窗口 —— 任务不再碰你的标签栏。
+
+### 新增
+
+- **`browser_window`** —— 建独立窗口跑任务。
+  `create` / `list` / `addTab` / `close`。
+  默认 `focused: false`，不抢焦点。
+- **隔离模式** —— 给任意操作传 `agentWindow: true`，
+  找标签时只在这个窗口里找，38 处调用点全部支持。
+  没有任务窗口时报 `no_agent_window`，不会悄悄落到你的标签上。
+
+### 已知限制（Chrome 公共 API 边界）
+
+- 无法保证零瞬时激活 —— 某些页面弹原生窗口时仍会短暂抢焦点
+- 无法把焦点恢复给其他应用
+  （BrowserSkill 的 README 也承认这两点）
+
+### 数字
+
+- 工具 54 个，扩展命令 75 条
+- 测试 873 项
+
+---
+
+## [2.9.3] — 2026-12-02
+
+修一个会导致**重复下单**的隐患。
+
+### 修复
+
+**副作用账本**（对标 BrowserSkill IntentWal）
+CDP 断开时我的重连逻辑会重放操作。如果第一次「提交订单」已经把请求
+发出去了，重放就是下第二单。
+
+现在可能产生服务端状态的命令（click / type / key / navigate / drag）
+都走账本，三态记录：
+
+- `committed` 明确成功 → 不重做
+- `failed` 明确失败 → 可安全重做
+- `unknown` 无法判断 → **禁止自动重试**，报 `effect_unknown` 要求人工核对
+
+用 `browser_intent` 查账本、确认状态。
+
+### 数字
+
+- 工具 53 个，扩展命令 71 条
+- 测试 854 项
+
+---
+
+## [2.9.2] — 2026-12-02
+
+对标腾讯 BrowserSkill 补四项能力。
+
+### 新增
+
+- **网络证据链** — 点了没反应时能看到它到底发了什么请求。
+  `browser_net_capture` / `net_list` / `net_body` / `net_stop` / `browser_console`。
+  环形缓冲 500 条，敏感头（Authorization/Cookie）自动脱敏，detach 时标记捕获失效。
+- **共享控制** — 你操作时我让开。页面内装探针只认真实输入（`isTrusted`），
+  `browser_coop({ action: 'wait' })` 等用户停手再继续。
+- **操作审计** — 记录每一步做了什么。只记元数据，不记页面内容和表单值。
+- **表格导出** — `browser_sheet_export` 直接产出 CSV/TSV/JSON。
+  默认加 BOM（中文 Excel 不乱码），前导 `= + - @` 加 `'` 防公式注入。
+- **分段长截图** — `browser_long_screenshot` 逐屏滚动拼接，
+  能拿到虚拟列表的真实全部内容（`fullPage` 只能截第一屏）。
+  用真实 `scrollY` 定位（虚拟列表会吸附），截完还原滚动位置。
+
+### 数字
+
+- 工具 52 个，扩展命令 67 条
+- 测试 835 项
+
+---
+
 ## [2.9.1] — 2026-12-01
 
 修三个会让插件「看起来没反应」的问题。

@@ -99,8 +99,11 @@ console.log('\n──── ④b epoch 复用与编号隔离 ────')
 
   ok(!/const epoch = prevEpoch \+ 1/.test(seg),
      '★ pageFindElements 不递增 epoch')
-  ok(/let epoch = Number\(window\.__dshRefEpoch\) \|\| 0/.test(seg),
-     '★ pageFindElements 复用当前 epoch')
+  // epoch 读取已升级为「window 优先 + DOM 属性回退」，
+  // 解决跨 world（MAIN/ISOLATED）读到 0 的问题。
+  ok(/let epoch = \(Number\(window\.__dshRefEpoch\)/.test(seg)
+    || /let epoch = Number\(window\.__dshRefEpoch\)/.test(seg),
+    '★ pageFindElements 复用当前 epoch')
 
   // 候选编号要从 1001 起，避开快照的 1..400
   ok(/1001 \+ i/.test(seg) || /seq = 1001/.test(seg),

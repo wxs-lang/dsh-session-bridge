@@ -505,6 +505,22 @@ browser_navigate({ url: "...", browser: "qqbrowser" })  // 只动 QQ浏览器
 | `eval_timeout` | 脚本执行超时（默认 25 秒） | 拆成小步：每次只做一件事，或分多次调用 |
 | `page_busy` | 页面负载过高，CDP 无法响应 | 等页面跑完；长活改用 `browser_task_start` 拆步 |
 | `not_actionable` | 元素不可点击（遮挡/动画/禁用） | 传 `strict:false` 强制尝试，或先等元素稳定 |
+| `body_gone` | 响应体已被浏览器丢弃 | 捕获期间尽快取；太晚取不到属正常 |
+| `effect_unknown` | 操作可能已生效但没拿到确认 | 先在页面核对，再用 `browser_intent` confirm，不要直接重做 |
+| `no_agent_window` | 没有任务窗口 | 先 `browser_window create`，再 `addTab` |
+| `read_failed` | 只读字段读取失败 | 看 message；ref 失效请重新 snapshot |
+| `precondition_failed` | 输入前条件不满足 | 页面已变，重新观察后再决定 |
+| `budget_exceeded` | 超出节点/字节/时间预算 | 降 maxRows/maxCols/maxNodes，或用 task 拆小步 |
+| `tab_discarded` | 标签页已休眠，内容不在内存 | 先 wake 或重开页面 |
+| `tab_background` | 标签在后台，浏览器严重节流 | 切到前台再操作 |
+| `intercepted` | 点击点被其他元素挡住 | 先显式关掉遮罩/蒙层，再点 |
+| `not_visible` | 目标尺寸为 0 | 检查 display:none / 元素未渲染 |
+| `out_of_viewport` | 目标中心不在视口内 | 可能是 fixed 定位或被裁切 |
+| `window_create_failed` | 建窗口失败 | 看 message |
+| `window_close_failed` | 关窗口失败 | 可能已经关了 |
+| `tab_create_failed` | 建标签失败 | 看 message |
+| `empty_sheet` | 没读到列名，不是表格页或有虚拟滚动 | 先 browser_sheet_probe 确认类型 |
+| `sheet_read_failed` | 表格读取失败 | 看 message；先 probe 确认适配器 |
 | `tab_ambiguous` | 有多个标签可选，无法确定用哪个 | 先 `browser_tab_which` 看候选，再显式传 `tabId` |
 | `unsupported` | 浏览器不支持该 API | 换 Chrome 120+ 或更新扩展 |
 | `permission_missing` | 扩展缺少权限 | chrome://extensions 重载扩展 |

@@ -1264,44 +1264,598 @@ const TOOL_SPECS = [
     },
   },
   {
-    name: 'browser_click',
-    description: `点击元素。优先用 ref（来自 browser_snapshot，如 "e12"）；没有 ref 时可退化为视口坐标 x/y（CSS 像素，document.elementFromPoint 命中后派发真实事件序列）。${WHEN}`,
+    name: 'browser_network_stop',
+    description: `**停止网络捕获并清空数据**。${WHEN}`,
     parameters: {
       type: 'object',
       properties: {
-        tabId: { type: 'number', description: '标签页 id；省略则用当前活动标签页' },
-        ref: { type: 'string', description: '元素 ref，如 e12' },
-        x: { type: 'number', description: '视口坐标 X（CSS px），ref 缺失时使用' },
-        y: { type: 'number', description: '视口坐标 Y（CSS px），ref 缺失时使用' },
-        double: { type: 'boolean', description: '双击' },
-        snapshot: { type: 'boolean', description: '点击后是否返回新快照，默认 true' },
+        tabId: { type: 'number', description: '标签页 id' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
       },
       required: ['tabId'],
       additionalProperties: false,
     },
     async run(args, bridge) {
-      if (!args.ref && (args.x == null || args.y == null)) {
-        return fail(E.badArgs, '需要 ref，或者同时给 x 和 y')
-      }
-      // 用 ref 就要确认快照还新鲜 —— 否则可能在已导航的页面上点错位置
-      if (args.ref) {
-        const stale = checkSnapshotFresh(args.tabId, bridge) || await verifySnapshotUrl(args.tabId, bridge)
-        if (stale) return stale
-      }
-      const r = await bridge.request('tab.click', {
+      const r = await bridge.request('network.stop', {
         tabId: args.tabId,
-        mode: args.mode || 'dom',
-        ref: args.ref,
-        x: args.x,
-        y: args.y,
-        double: args.double === true,
-        snapshot: args.snapshot !== false,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 20000 })
+      return r
+    },
+  },
+  {
+    name: 'browser_network_detail',
+    description: `**读某个捕获请求的详情**（含响应体）。
+
+用 \`browser_network_list\` 拿到的 requestId 查。
+
+返回：请求/响应头（已脱敏）、POST body（已脱敏）、响应结构。
+
+注意：响应体只保留结构预览，超大响应会截断。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        requestId: { type: 'string', description: '从 network_list 拿到的 requestId' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId', 'requestId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('network.detail', {
+        tabId: args.tabId,
+        requestId: args.requestId,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 20000 })
+      return r
+    },
+  },
+  {
+    name: 'browser_network_list',
+    description: `**列出已捕获的网络请求**（按时间倒序）。
+
+返回每个请求的：requestId / method / url / status / mimeType / size / hasBody。
+
+**敏感头已自动脱敏**：Authorization、Cookie、Token、Secret、Session 等
+一律替换成 \`<redacted>\`，凭据样式的值（Bearer xxx / JWT / 长 hex）也替换。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        urlFilter: { type: 'string', description: '只列 URL 含这段文字的' },
+        limit: { type: 'number', description: '最多几条，默认 50，上限 300' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('network.list', {
+        tabId: args.tabId,
+        urlFilter: args.urlFilter,
+        limit: clampInt(args.limit, 50, 1, 300),
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 20000 })
+      return r
+    },
+  },
+  {
+    name: 'browser_network_start',
+    description: `**开始捕获页面的网络请求**（XHR / fetch）。
+
+用途：读页面自己发的接口，不用从 DOM 里刮数据。
+
+启动后用 \`browser_network_list\` 读结果，用 \`browser_network_detail\` 看响应体。
+捕获窗口最长 5 分钟，MV3 SW 回收会丢失数据。
+
+只收 XHR/Fetch 和 URL 含 .json/.do/.action/.api 的请求，静态资源自动跳过。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        urlFilter: { type: 'string', description: '只捕获 URL 含这段文字的请求' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('network.start', {
+        tabId: args.tabId,
+        urlFilter: args.urlFilter,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 25000 })
+      if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
+      return r
+    },
+  },
+  {
+    name: 'browser_dialogs',
+    description: `**列出 / 批量关闭页面上的弹窗与遮罩**。
+
+昨天在 DSM 上要关 5 个层叠弹窗（防火墙通知、文件系统扫描、上传任务、套件中心条款…），
+每次都得截图→找坐标→点→再截图确认，十几轮才关完。这个命令一次搞定。
+
+**list（默认）**：列出所有可见弹窗
+- 标题文本、类名、id、位置、z-index
+- 每个弹窗里的按钮及其坐标
+- 自动去重（外层 wrap 与内层 dialog 只留内层）
+
+**close**：批量关闭
+- \`keep\`：保留标题匹配这段文字的（不关）
+- \`only\`：只关标题匹配这段文字的
+- 关闭顺序：ExtJS destroy → 点「取消/关闭/忽略」→ DOM 移除兜底
+
+例子：
+\`\`\`js
+// 看看有什么挡着
+browser_dialogs({ action: 'list' })
+
+// 全关掉
+browser_dialogs({ action: 'close' })
+
+// 只关防火墙那个，其它留着
+browser_dialogs({ action: 'close', only: '防火墙' })
+\`\`\`${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        action: {
+          type: 'string',
+          enum: ['list', 'close'],
+          description: 'list=只看（默认），close=批量关闭',
+        },
+        keep: { type: 'string', description: 'close 时保留标题含这段文字的弹窗' },
+        only: { type: 'string', description: 'close 时只关标题含这段文字的弹窗' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('tab.dialogs', {
+        tabId: args.tabId,
+        action: args.action || 'list',
+        keep: args.keep,
+        only: args.only,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 25000 })
+      return r
+    },
+  },
+  {
+    name: 'browser_wait_for',
+    description: `**等页面到达某个状态**（四种模式，用 MutationObserver 不轮询）。
+
+强烈建议在每次点击/导航后用它代替固定 sleep —— 快得多也稳得多。
+
+**模式**
+- \`stable\`（默认）：等 DOM 连续 \`quietMs\` 不再变化
+- \`selector\`：等选择器出现（配 \`state: "gone"\` 等它消失）
+- \`text\`：等文字出现（配 \`state: "gone"\` 等它消失）
+- \`url\`：等 URL 包含某段字符串
+
+**返回值**
+\`{ reason, elapsedMs }\`，reason ∈ \`found|gone|quiet|capped|timeout\`。
+超时会告诉你在等什么，不是只报"超时"。
+
+例子：
+\`\`\`js
+// 点完查询，等表格重新渲染
+browser_click({ text: '查询' })
+browser_wait_for({ mode: 'stable', quietMs: 500 })
+
+// 等加载遮罩消失
+browser_wait_for({ selector: '.loading-mask', state: 'gone' })
+
+// 等页面出现"共 123 条"
+browser_wait_for({ mode: 'text', text: '共 ' })
+\`\`\`${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        mode: {
+          type: 'string',
+          enum: ['stable', 'selector', 'text', 'url'],
+          description: '等待模式，默认 stable',
+        },
+        selector: { type: 'string', description: 'mode=selector 时的选择器' },
+        text: { type: 'string', description: 'mode=text 时要等的文字' },
+        urlContains: { type: 'string', description: 'mode=url 时要匹配的 URL 片段' },
+        state: {
+          type: 'string',
+          enum: ['present', 'gone'],
+          description: 'selector/text 模式：等出现还是等消失，默认 present',
+        },
+        quietMs: { type: 'number', description: 'stable 模式的静默时长，默认 400ms' },
+        timeoutMs: { type: 'number', description: '最长等多久，默认 8000ms，上限 120000' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('wait.for', {
+        tabId: args.tabId,
+        mode: args.mode || 'stable',
+        selector: args.selector,
+        text: args.text,
+        urlContains: args.urlContains,
+        state: args.state || 'present',
+        quietMs: clampInt(args.quietMs, 400, 50, 5000),
+        timeoutMs: clampInt(args.timeoutMs, 8000, 100, 120000),
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 130000 })
+      return r
+    },
+  },
+  {
+    name: 'browser_stealth',
+    description: `**给当前页面打反检测补丁**。
+
+补 6 项（借鉴 OpenCLI stealth）：
+- \`navigator.webdriver\` → false（真实 Chrome 返回 false 而非 undefined）
+- \`window.chrome\` 补全（headless 缺失，有 runtime/loadTimes/csi）
+- \`navigator.plugins\` 补全（空列表在真实浏览器几乎不存在）
+- \`navigator.languages\` 补全（默认 zh-CN/zh/en）
+- \`Permissions.query\` 归一化（headless 查 notifications 会抛异常）
+- 清理 \`__playwright\` / \`__puppeteer\` / \`cdc_\` 前缀痕迹
+
+**注意**：页面已加载完时，补丁只影响后续脚本执行。
+要在导航前生效，先开 stealth 再导航。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('stealth.apply', {
+        tabId: args.tabId,
+        agentWindow: args.agentWindow === true,
       }, { timeoutMs: 20000 })
       if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
       return r
     },
   },
   {
+    name: 'browser_compound',
+    description: `**展开复杂表单控件的信息**（下拉有哪些选项、日期用什么格式、文件收什么类型）。
+
+snapshot 只能给出 \`{ role: 'combobox', name: 'rc_select_83' }\`，
+AI 不知道这是"类目"还是"下架原因"，也不知道有哪些选项。
+
+这个工具补齐：
+
+**原生控件**
+- \`input[type=date|time|month|week]\` → 格式 \`YYYY-MM-DD\` + min/max
+- \`input[type=file]\` → \`multiple\` + \`accept\` + 已选文件名
+- \`select\` → 全部选项 + 当前值 + \`options_total\`
+
+**自绘下拉**（Ant Design / Arco / Element UI / 抖店 ecom-g）
+选项在展开时才渲染，静态读不到。传 \`expand: true\` 让我点开再读。
+
+**什么时候用**：遇到 \`role=combobox\` 或日期输入框，信息不够决策时。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        selector: { type: 'string', description: '目标控件的 CSS 选择器' },
+        ref: { type: 'string', description: '或用快照的 ref' },
+        expand: { type: 'boolean', description: 'true = 展开自绘下拉再读选项（有副作用）' },
+        optionsCap: { type: 'number', description: '最多返回几个选项，默认 50，上限 200' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('compound.read', {
+        tabId: args.tabId,
+        selector: args.selector,
+        ref: args.ref,
+        expand: args.expand === true,
+        optionsCap: clampInt(args.optionsCap, 50, 1, 200),
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 25000 })
+      if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
+      return r
+    },
+  },
+  {
+    name: 'browser_listeners_probe',
+    description: `**找出「有事件监听器但没有可点特征」的元素**（CDP 兜底）。
+
+针对纯 \`addEventListener\` 的场景：
+\`\`\`html
+<div id="b9" style="cursor:auto">纯监听器</div>
+<script>document.getElementById('b9').addEventListener('click', fn)</script>
+\`\`\`
+这种元素没有 React/Vue 属性、没有 cursor:pointer、没有 role/tabindex/onclick ——
+页面侧所有判据全部失效，只有 CDP 的 \`DOMDebugger.getEventListeners\` 能读。
+
+**什么时候用**：\`browser_snapshot\` 显示某块区域"什么都没有"，
+但你肉眼能看到按钮。用 selector 限定范围再跑这个。
+
+**代价**：每个节点一次 CDP 往返（约 1ms），最多扫 maxNodes 个。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        selector: { type: 'string', description: '限定搜索范围，如 "#form" 或 ".toolbar"；省略则全页' },
+        eventFilter: { type: 'string', description: '只要注册了这个事件的，默认 click' },
+        maxNodes: { type: 'number', description: '最多扫描多少个节点，默认 300，上限 500' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('listeners.probe', {
+        tabId: args.tabId,
+        selector: args.selector,
+        eventFilter: args.eventFilter,
+        maxNodes: clampInt(args.maxNodes, 300, 10, 500),
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 40000 })
+      if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
+      return r
+    },
+  },
+  {
+    name: 'browser_masks_list',
+    description: `**列出页面上所有可能拦截点击的遮罩层**。
+
+借鉴 BrowserSkill 的 \`target_covered\` 处理：它只报告不移除，
+恢复建议是 "Inspect or dismiss the covering layer"。这个工具帮你找出该关什么。
+
+判定「可疑遮罩」的条件：
+- \`position: fixed\` 或 \`absolute\`
+- \`z-index >= 1000\`
+- 覆盖面积 > 视口 50%
+- \`pointer-events\` 不是 none
+- 自身无可见文本（有文本是正常对话框内容）
+
+返回每个遮罩的 selector / 面积占比 / z-index / 祖先链，
+并用 \`suspectedStale\` 标记「无文本 + 大面积」的典型残留遮罩。
+
+典型场景：DSM / Vuetify 的 \`v-window-mask\` 在异步操作后忘记移除，
+导致整页点不动。用这个工具能立刻定位。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('masks.list', {
+        tabId: args.tabId,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 20000 })
+      if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
+      return r
+    },
+  },
+  {
+    name: 'browser_masks_unblock',
+    description: `**处理拦截点击的遮罩层**（默认预演，不动手）。
+
+代价不对称：解开成功省一次操作，解开错误会破坏正在用的页面。
+所以默认 \`dryRun: true\` —— 只报会解哪些，你确认后再真执行。
+
+**只解这两种（最严判据）：**
+- \`opacity < 0.05\` 视觉完全透明，不可能承载内容
+- \`class\` 含 mask / masking / overlay / scrim / backdrop / veil，
+  且不含任何语义子元素（a / button / input / td / tr / li / option / label / form）
+
+**明确排除**（实测误伤过）：
+\`div.v-table\` / \`.v-scrollbar\` / \`.v-table-content\` ——
+它们 ownText 为空（文本在 td 里）、面积又大，早期用「无文本 + 大面积」
+判遮罩时被误解，破坏表格交互。
+
+只改 \`pointer-events\`，不删 DOM、不隐藏元素。
+Vue 重渲染会冲掉样式，所以幂等可重试。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        x: { type: 'number', description: '视口坐标 X（restore 模式下可省略）' },
+        y: { type: 'number', description: '视口坐标 Y（restore 模式下可省略）' },
+        selector: { type: 'string', description: '可选：目标元素 selector，用于判断是否已到达' },
+        dryRun: { type: 'boolean', description: '预演模式，默认 true（只看不动）；确认后传 false' },
+        restore: { type: 'boolean', description: 'true = 撤销本次会话解开的层' },
+        maxLayers: { type: 'number', description: '最多看几层，默认 6，上限 10' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('masks.unblock', {
+        tabId: args.tabId,
+        x: args.x,
+        y: args.y,
+        selector: args.selector,
+        dryRun: args.dryRun !== false,
+        restore: args.restore === true,
+        maxLayers: clampInt(args.maxLayers, 6, 1, 10),
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 25000 })
+      if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
+      return r
+    },
+  },
+  {
+    name: 'browser_snap_cdp',
+    description: `**浏览器判定的结构化快照**（CDP DOMSnapshot + Accessibility）。
+
+和 browser_snapshot 的区别：
+- 用浏览器原生的 \`isClickable\` 字段判定可点性，不靠 cursor:pointer 猜
+- role / name 来自无障碍树，是浏览器算好的
+- 带 \`paintOrder\` / \`zIndex\`，遮挡关系一目了然
+- 带 \`coveredBy\`：被谁挡住了，直接告诉你
+
+实测（三层嵌套 div 全有 cursor:pointer）：
+- 旧的 cursor 推断 → 3 个候选
+- isClickable → 1 个（只有真正处理点击的那层被标）
+
+速度：6~15ms（旧实现 200~600ms）。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        maxNodes: { type: 'number', description: '返回上限，默认 400' },
+        includeAX: { type: 'boolean', description: '是否合并无障碍树（role/name），默认 true' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('snap.cdp', {
+        tabId: args.tabId,
+        maxNodes: clampInt(args.maxNodes, 400, 1, 2000),
+        includeAX: args.includeAX !== false,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 30000 })
+      if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
+      return r
+    },
+  },
+  {
+    name: 'browser_hit_cdp',
+    description: `**CDP 原生命中检测**（替代 elementFromPoint）。
+
+处理 elementFromPoint 处理不了的情况：
+- \`::before\` / \`::after\` 伪元素
+- Shadow DOM host
+- 跨进程 iframe（OOPIF）
+
+两种用法：
+1. 只给坐标 → 返回命中的元素（tag / id / class）
+2. 加 \`backendNodeId\` → 判断该点是否属于这个节点（含祖孙关系）
+
+坐标是**视口 CSS 像素**，内部自动换算成文档坐标。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        x: { type: 'number', description: '视口坐标 X（CSS px）' },
+        y: { type: 'number', description: '视口坐标 Y（CSS px）' },
+        backendNodeId: { type: 'number', description: '可选：判断该点是否属于这个节点' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
+      },
+      required: ['tabId', 'x', 'y'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const r = await bridge.request('hit.cdp', {
+        tabId: args.tabId,
+        x: args.x,
+        y: args.y,
+        backendNodeId: args.backendNodeId,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 20000 })
+      if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
+      return r
+    },
+  },
+  {
+    name: 'browser_click',
+    description: `点击元素。三种定位方式（优先级从高到低）：
+
+- \`ref\`：来自 browser_snapshot 的短 id（如 "e12"），最精确
+- \`selector\`：CSS 选择器，如 "#submit"、".btn-primary"
+- \`text\`：按可见文字找，如 "提交订单"、"更多实例"
+- \`near\`：配合 text，先缩到容器再找（rows 场景必用）
+
+**推荐顺序**：selector > text > ref > 坐标。坐标只在三者都不行时才用。
+
+多个元素匹配时**不猜**，返回候选列表让调用方选。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id；省略则用当前活动标签页' },
+        ref: { type: 'string', description: '元素 ref，如 e12' },
+        selector: { type: 'string', description: 'CSS 选择器，如 "#submit"' },
+        text: { type: 'string', description: '按可见文字精确/包含匹配，如 "更多实例"' },
+        near: {
+          type: 'string',
+          description: '配合 text 用：先找包含这段文字的容器（行/卡片/表单组），'
+            + '再在容器内找 text。解决「每行都有同名按钮」的歧义。'
+            + '例如 text="管理" + near="www.bohuixuan.top"',
+        },
+        x: { type: 'number', description: '视口坐标 X（CSS px）' },
+        y: { type: 'number', description: '视口坐标 Y（CSS px）' },
+        double: { type: 'boolean', description: '双击' },
+        waitNavigation: {
+          type: 'boolean',
+          description: '点击后是否等待导航。true=等满 3s，false=立即返回，默认 auto 智能判断',
+        },
+        expect: {
+          type: 'array',
+          description: '输入前的条件校验（最多 16 条）。任一条不满足则拒绝执行。'
+            + '每项 {target, field, equals}，field 可选 text/value/checked/exists/attribute',
+          items: { type: 'object' },
+        },
+        snapshot: { type: 'boolean', description: '点击后是否返回新快照，默认 true' },
+        maxElements: { type: 'number', description: '返回快照时的元素上限，默认 80' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找标签' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const hasCoord = args.x != null && args.y != null
+      if (!args.ref && !args.selector && !args.text && !hasCoord) {
+        return fail(E.badArgs,
+          '需要 ref、selector、text，或者同时给 x 和 y。'
+          + '推荐用 selector 或 text，比坐标可靠。')
+      }
+
+      // 用 ref 就要确认快照还新鲜 —— 否则可能在已导航的页面上点错位置
+      if (args.ref && !args.selector && !args.text) {
+        const stale = checkSnapshotFresh(args.tabId, bridge) || await verifySnapshotUrl(args.tabId, bridge)
+        if (stale) return stale
+      }
+
+      const r = await bridge.request('tab.click', {
+        tabId: args.tabId,
+        mode: args.mode || 'dom',
+        ref: args.ref,
+        selector: args.selector,
+        text: args.text,
+        near: args.near,
+        x: args.x,
+        y: args.y,
+        double: args.double === true,
+        waitNavigation: args.waitNavigation,
+        expect: args.expect,
+        snapshot: args.snapshot !== false,
+        maxElements: args.maxElements,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 30000 })
+
+      // 多候选：明确告诉调用方，不假装成功
+      if (r && r.ok === false && r.error === E.notActionable && r.candidates) {
+        return r
+      }
+
+      if (r && r.ok) await autoGroup(bridge, r.tabId ?? args.tabId)
+      return r
+    },
+  },
+  
+{
     name: 'browser_find_click',
     description: `按语义找元素并点击 —— **省掉整个快照往返**。
 
@@ -1646,6 +2200,501 @@ Chrome 的 Runtime.evaluate 配 awaitPromise 时，单个 Promise 超过约 6~8 
         url: String(args.url || ''),
         filename: String(args.filename || ''),
       }, { timeoutMs: 40000 })
+    },
+  },
+
+  {
+    name: 'browser_window',
+    description: `**独立任务窗口** —— 任务在自己的窗口里跑，不碰你的标签栏。
+
+对标 BrowserSkill 的 Agent Window：我开的页面在一个独立窗口里，
+你的标签栏一点不受影响。任务结束直接把窗口关掉，不留痕迹。
+
+action:
+  create   建任务窗口（默认不抢焦点）
+  list     列出所有任务窗口
+  addTab   在指定任务窗口里开标签（不碰用户窗口）
+  close    关掉任务窗口
+
+**隔离模式**：给任意操作传 \`agentWindow: true\`，
+找标签时就只在这个窗口里找，绝不会落到你的标签上。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'list', 'addTab', 'close'], description: '默认 list' },
+        url: { type: 'string', description: 'action=create/addTab 时的初始地址' },
+        windowId: { type: 'number', description: 'action=addTab/close 时的窗口 id' },
+        purpose: { type: 'string', description: '这个窗口干什么用（便于识别）' },
+        focused: { type: 'boolean', description: '是否切到前台，默认 false（不抢焦点）' },
+        active: { type: 'boolean', description: 'action=addTab 时新标签是否激活，默认 false' },
+        width: { type: 'number' },
+        height: { type: 'number' },
+      },
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const action = args.action || 'list'
+      if (action === 'create') {
+        return bridge.request('win.agent.create', {
+          url: args.url,
+          purpose: args.purpose,
+          focused: args.focused === true,
+          width: args.width,
+          height: args.height,
+        }, { timeoutMs: 25000 })
+      }
+      if (action === 'addTab') {
+        return bridge.request('win.agent.tab', {
+          windowId: args.windowId,
+          url: args.url,
+          active: args.active === true,
+        }, { timeoutMs: 20000 })
+      }
+      if (action === 'close') {
+        return bridge.request('win.agent.close', { windowId: args.windowId }, { timeoutMs: 20000 })
+      }
+      return bridge.request('win.agent.list', {}, { timeoutMs: 20000 })
+    },
+  },
+
+  {
+    name: 'browser_read',
+    description: `**只读字段读取** —— 安全的当前 DOM 取值，不能写、不能点。
+
+和 \`browser_eval\` 的根本区别：
+  · \`browser_eval\`  任意 JS，能写能点，页面 hook 全生效
+  · \`browser_read\`  固定函数 + 校验参数，**只读不写**
+
+用途：轮播变了、倒计时在跑、列表刷新了 —— 读当前真实值，别再反复截图。
+
+字段规格（每个 item 最多 32 个）：
+  { key: 'price', read: 'text' }                         读文本
+  { key: 'href', read: 'href' }                          读链接（自动补全相对路径）
+  { key: 'val', read: 'value' }                          读表单值
+  { key: 'checked', read: 'checked' }                    读勾选状态
+  { key: 'exists', read: 'exists' }                      判断存在
+  { key: 'sku', read: 'attribute', attribute: 'data-sku' } 读属性
+  { key: 'title', selector: 'h3', read: 'text' }         相对选择器
+
+安全：
+  · 密码框 / 银行卡 / 隐藏域的值不读，返回 null 并列入 \`redacted\`
+  · 相对选择器多匹配时报 ambiguous，不随便挑一个
+  · 三重预算：节点数 / 字节数 / 时间${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        selector: { type: 'string', description: '主文档 CSS 选择器' },
+        ref: { type: 'string', description: '或用快照 ref' },
+        fields: {
+          type: 'array',
+          items: { type: 'object' },
+          description: '字段规格数组，最多 32 个',
+        },
+        maxNodes: { type: 'number', description: '最多读几个节点，默认 100' },
+        timeoutMs: { type: 'number', description: '时间预算，默认 8000' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找标签' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('read.fields', {
+        tabId: args.tabId,
+        selector: args.selector,
+        ref: args.ref,
+        fields: args.fields,
+        maxNodes: args.maxNodes,
+        timeoutMs: args.timeoutMs,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_sheet_extract',
+    description: `**表格深度提取** —— 保留表头层级、合并单元格、完整度声明。
+
+和 \`browser_sheet_read\` 的区别：
+  · \`sheet_read\`     适合 Canvas 表格（腾讯文档/飞书/企微），走各家内部 API
+  · \`sheet_extract\`  适合原生 <table>，按 HTML 表格模型解析
+
+额外提供（\`sheet_read\` 没有的）：
+  · \`columns[].headerPath\`  多级表头路径，如 ["销售额","本月"]
+  · \`spans\`                 合并单元格（rowSpan/colSpan），覆盖位置按官方约定置 null
+  · \`rowSources\`            每行在 DOM 里的位置（便于溯源）
+  · \`coverage.dataset_complete\`  **永不谎报 true** —— 只有 incomplete/unknown
+
+**重要**：返回值里的 \`coverage\` 告诉你数据是否完整。
+不要假设拿到的是全量，先看 coverage。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        selector: { type: 'string', description: '目标表格选择器，不传则选最大的' },
+        kind: { type: 'string', enum: ['auto', 'table', 'aria'], description: 'auto=自动识别（默认）' },
+        maxRows: { type: 'number', description: '最多几行，默认 500' },
+        maxCols: { type: 'number', description: '最多几列，默认 100' },
+        timeoutMs: { type: 'number', description: '时间预算，默认 12000' },
+        agentWindow: { type: 'boolean' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('sheet.extract', {
+        tabId: args.tabId,
+        selector: args.selector,
+        kind: args.kind,
+        maxRows: args.maxRows,
+        maxCols: args.maxCols,
+        timeoutMs: args.timeoutMs,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 40000 })
+    },
+  },
+
+  {
+    name: 'browser_intent',
+    description: `**副作用账本** —— 防止重连后重复执行（如下两次单）。
+
+**为什么需要**：CDP 断开时我的重连逻辑会重放操作。
+如果第一次「提交订单」已经发出去，重放就是第二次提交。
+
+现在这类操作会记账：
+  · 明确成功 → committed（不重复）
+  · 明确失败 → failed（可安全重做）
+  · **无法判断 → unknown（禁止自动重试，要求人工确认）**
+
+action:
+  list     查账本（看有没有 unknown 需要处理）
+  confirm  人工标记某条的结果：state='committed' | 'failed'
+  clear    清空${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'confirm', 'clear'], description: '默认 list' },
+        tabId: { type: 'number', description: 'action=list 时只看这个标签' },
+        state: { type: 'string', description: 'action=list 时按状态过滤；action=confirm 时是目标状态' },
+        unsettledOnly: { type: 'boolean', description: '只看 pending/unknown' },
+        id: { type: 'string', description: 'action=confirm 时的记录 id' },
+        note: { type: 'string', description: 'action=confirm 时的备注' },
+        limit: { type: 'number' },
+      },
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const action = args.action || 'list'
+      if (action === 'confirm') {
+        return bridge.request('intent.confirm', {
+          id: String(args.id || ''),
+          state: String(args.state || ''),
+          note: args.note,
+        }, { timeoutMs: 15000 })
+      }
+      if (action === 'clear') {
+        return bridge.request('intent.clear', {}, { timeoutMs: 15000 })
+      }
+      return bridge.request('intent.list', {
+        tabId: args.tabId,
+        state: args.state,
+        unsettledOnly: args.unsettledOnly === true,
+        limit: args.limit,
+      }, { timeoutMs: 15000 })
+    },
+  },
+
+  {
+    name: 'browser_coop',
+    description: `**共享控制** —— 检查用户是否正在操作页面，我在操作前先让开。
+
+对标 BrowserSkill 的「pause it while you edit」：你动鼠标/打字时我不抢，
+停手后我再继续。
+
+action:
+  install   装探针（每个标签装一次）
+  status    看当前用户状态（busy / idle）
+  wait      等用户停手（带超时）
+  progress  看用户改过哪些字段（部分完成识别）${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        action: { type: 'string', enum: ['install', 'status', 'wait', 'progress'], description: '默认 status' },
+        windowMs: { type: 'number', description: '用户操作后多少毫秒算「正在用」，默认 2500' },
+        maxWaitMs: { type: 'number', description: 'action=wait 时最多等多久，默认 10000' },
+        agentWindow: { type: 'boolean', description: '只在任务窗口里找标签' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const action = args.action || 'status'
+      const cmd = action === 'install' ? 'coop.install'
+        : action === 'wait' ? 'coop.wait'
+        : action === 'progress' ? 'coop.progress'
+        : 'coop.status'
+      return bridge.request(cmd, {
+        tabId: args.tabId,
+        windowMs: args.windowMs,
+        maxWaitMs: args.maxWaitMs,
+        agentWindow: args.agentWindow === true,
+      }, { timeoutMs: 70000 })
+    },
+  },
+
+  {
+    name: 'browser_audit',
+    description: `**操作审计** —— 记录我每一步做了什么。
+
+只记元数据（命令、参数摘要、成功/失败、耗时），
+不记页面内容、表单值、截图 —— 隐私优先。
+
+action:
+  list    查日志（可按 tab / 命令 / 时间 / 只看失败过滤）
+  stats   统计（成功率、平均耗时、Top 命令）
+  clear   清空${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'stats', 'clear'], description: '默认 list' },
+        tabId: { type: 'number', description: '只看这个标签的' },
+        cmd: { type: 'string', description: '按命令名过滤（模糊）' },
+        sinceMs: { type: 'number', description: '只看最近 N 毫秒内' },
+        failedOnly: { type: 'boolean', description: '只看失败的' },
+        limit: { type: 'number', description: '最多返回几条，默认 100' },
+      },
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      const action = args.action || 'list'
+      const cmd = action === 'stats' ? 'audit.stats'
+        : action === 'clear' ? 'audit.clear' : 'audit.list'
+      return bridge.request(cmd, {
+        tabId: args.tabId,
+        cmd: args.cmd,
+        sinceMs: args.sinceMs,
+        failedOnly: args.failedOnly === true,
+        limit: args.limit,
+      }, { timeoutMs: 20000 })
+    },
+  },
+
+  {
+    name: 'browser_sheet_export',
+    description: `**表格导出** —— 把表格直接转成 CSV/JSON 文本。
+
+读 + 转换一步完成，配合 browser_save_file 落盘：
+  const r = await browser_sheet_export({ tabId, format: 'csv' })
+  await browser_save_file({ path: 'C:\\xxx.csv', base64: btoa(...) })
+
+CSV 细节：默认加 BOM（中文 Excel 不乱码），前导 = + - @ 自动加 ' 防公式注入。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        format: { type: 'string', enum: ['csv', 'tsv', 'json'], description: '默认 csv' },
+        sheet: { type: 'string', description: '工作表名或索引' },
+        adapter: { type: 'string', description: '强制适配器' },
+        maxRows: { type: 'number' },
+        maxCols: { type: 'number' },
+        fields: { type: 'array', items: { type: 'string' }, description: '只导出这些列' },
+        where: { type: 'object', description: '行筛选条件' },
+        separator: { type: 'string', description: 'csv 分隔符，默认逗号' },
+        bom: { type: 'boolean', description: '是否加 BOM，默认 true' },
+        arrayMode: { type: 'boolean', description: 'json 用数组而非对象' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('sheet.export', {
+        tabId: args.tabId,
+        format: args.format || 'csv',
+        sheet: args.sheet,
+        adapter: args.adapter,
+        maxRows: args.maxRows,
+        maxCols: args.maxCols,
+        fields: args.fields,
+        where: args.where,
+        separator: args.separator,
+        bom: args.bom,
+        arrayMode: args.arrayMode === true,
+      }, { timeoutMs: 90000 })
+    },
+  },
+
+  {
+    name: 'browser_long_screenshot',
+    description: `**分段长截图** —— 处理超高页面和虚拟滚动列表。
+
+和 browser_screenshot(fullPage) 的区别：
+  · fullPage    用 CDP clip 一次截完，快、不改布局
+                 但对虚拟滚动列表只能截到第一屏（其余是空白）
+  · long_screenshot  逐屏滚动 + 拼接，能拿到虚拟列表的真实全部内容
+
+代价：慢（每屏 220ms 等待），且会短暂滚动页面。
+
+用于：Element Plus 虚拟表格、AG Grid、腾讯文档长表、无限滚动列表。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        format: { type: 'string', enum: ['png', 'jpeg'], description: '默认 png' },
+        quality: { type: 'number', description: 'jpeg 质量 1-100，默认 80' },
+        overlap: { type: 'number', description: '相邻屏重叠像素，默认 0' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('page.stitch', {
+        tabId: args.tabId,
+        format: args.format || 'png',
+        quality: args.quality,
+        overlap: args.overlap,
+      }, { timeoutMs: 180000 })
+    },
+  },
+
+  {
+    name: 'browser_net_capture',
+    description: `**开始捕获网络请求和控制台** —— 排查网页问题的核心能力。
+
+BrowserSkill 的核心价值之一是「把操作和请求连起来」。这个工具补上了这块：
+点了按钮没反应？现在能看到它到底发了什么请求、返回了什么、报了什么错。
+
+用法：
+  1. browser_net_capture({ tabId })            ← 开始
+  2. 操作页面（点击/提交）
+  3. browser_net_list({ tabId })               ← 看请求
+  4. browser_net_body({ tabId, requestId })    ← 看响应体
+  5. browser_net_stop({ tabId })               ← 停止
+
+注意事项：
+  · 捕获期间该标签保持 attach，会有一条调试横幅
+  · 关掉标签或打开 DevTools 会中断捕获
+  · 敏感头（Authorization / Cookie）自动脱敏${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: '标签页 id' },
+        keep: { type: 'boolean', description: '保留上次捕获的数据（默认清空重来）' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('net.capture', {
+        tabId: args.tabId,
+        keep: args.keep === true,
+      }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_net_list',
+    description: `列出已捕获的网络请求，支持过滤。
+
+过滤参数：
+  urlContains    URL 包含某段文字
+  method         只看某个方法（GET/POST）
+  statusGte      只看状态码 >= N（如 400 看错误）
+  failedOnly     true = 只看失败的（4xx/5xx/网络错误）
+  slowMs         只看耗时 >= N 毫秒的
+  includeConsole true = 同时返回控制台消息${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        urlContains: { type: 'string' },
+        method: { type: 'string' },
+        statusGte: { type: 'number' },
+        failedOnly: { type: 'boolean' },
+        slowMs: { type: 'number' },
+        includeConsole: { type: 'boolean' },
+        limit: { type: 'number', description: '最多返回几条，默认 50' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('net.list', {
+        tabId: args.tabId,
+        urlContains: args.urlContains,
+        method: args.method,
+        statusGte: args.statusGte,
+        failedOnly: args.failedOnly === true,
+        slowMs: args.slowMs,
+        includeConsole: args.includeConsole === true,
+        limit: args.limit,
+      }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_net_body',
+    description: `取某个请求的响应体。
+
+响应体可能已经被浏览器丢弃（请求完成太久 / 页面导航过），
+那时会报 body_gone —— 建议在捕获期间尽快取。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        requestId: { type: 'string', description: '从 browser_net_list 拿到的 requestId' },
+      },
+      required: ['tabId', 'requestId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('net.body', {
+        tabId: args.tabId,
+        requestId: String(args.requestId || ''),
+      }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_net_stop',
+    description: `停止捕获，返回完整汇总（所有请求 + 控制台）。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('net.stop', { tabId: args.tabId }, { timeoutMs: 30000 })
+    },
+  },
+
+  {
+    name: 'browser_console',
+    description: `读页面控制台消息（含未捕获异常）。
+
+先 browser_net_capture 开始捕获，操作页面后用它看报错。
+errorsOnly=true 只看 error 和 exception。${WHEN}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        errorsOnly: { type: 'boolean', description: '只看错误和异常' },
+        level: { type: 'string', description: '按级别过滤：log/warn/error/exception' },
+        limit: { type: 'number', description: '最多返回几条，默认 100' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    async run(args, bridge) {
+      return bridge.request('console.list', {
+        tabId: args.tabId,
+        errorsOnly: args.errorsOnly === true,
+        level: args.level,
+        limit: args.limit,
+      }, { timeoutMs: 20000 })
     },
   },
 

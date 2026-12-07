@@ -74,7 +74,9 @@ console.log('\n──── ③ SW 保活 ────')
   ok(BG.includes('function stopDbgKeepAlive'), '有空闲停止函数')
   ok(BG.includes('ensureDbgKeepAlive()'), '租约建立时启动')
 
-  const i = BG.indexOf("DBG_KEEPALIVE_ALARM = '")
+  // 常量和 ensureDbgKeepAlive 现在分处（常量被提到 dbgLeases 附近），
+  // 改为在函数体内找心跳配置
+  const i = BG.indexOf('function ensureDbgKeepAlive')
   const seg = BG.slice(i, i + 2000)
   ok(seg.includes('periodInMinutes: 0.4'), '24 秒心跳（低于 30s 回收线）')
   ok(seg.includes('Runtime.enable'), '心跳用轻量命令')

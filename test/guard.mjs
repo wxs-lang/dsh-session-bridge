@@ -99,7 +99,8 @@ console.log('\n──── ⑤ 接入实际路径 ────')
 {
   for (const fn of ['cmdTabClick', 'cmdTabType', 'cmdFindAndClick']) {
     const i = BG.indexOf(`async function ${fn}(`)
-    const seg = BG.slice(i, i + 400)
+    const j = BG.indexOf('\nasync function', i + 30)
+    const seg = BG.slice(i, j > i ? j : i + 6000)
     ok(seg.includes('guardWrite'), `★ ${fn} 已接入守卫`)
   }
 }

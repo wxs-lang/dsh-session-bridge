@@ -100,5 +100,62 @@ console.log('\n──── ② handlers 引用的函数都存在 ────')
   }
 }
 
+// ── ③ 关键函数都存在（防"只写调用不写定义"）──
+console.log('\n──── ③ 关键函数定义完整性 ────')
+{
+  // 这些函数被 handlers / handleCommand 在主路径上调用，
+  // 只写调用不写定义会导致运行时 ReferenceError（2026-12-02 的 withIntent 就是）
+  const MUST_DEFINE = [
+    'withIntent', 'describeTarget', 'intentBegin', 'intentSettle', 'settleOnError',
+    'checkExpectations', 'injectWithBudget', 'checkBudget',
+    'pageExtractTable', 'pageExtractAriaTable', 'pageReadFields', 'pageCheckExpect',
+    'pageInstallUserProbe', 'pageUserActivity', 'pageReadTouchedFields',
+    'pageStitchImages', 'stitchFullPage',
+    'handleCdpEvent', 'redactHeaders', 'oplogRecord',
+    'csvEscape', 'toCsv', 'toJson',
+    'cmdNetCapture', 'cmdCoopStatus', 'cmdCoopProgress', 'cmdOplogList',
+    'cmdIntentList', 'cmdSheetExtract', 'cmdSheetExport', 'cmdReadFields',
+    'cmdWinAgentCreate', 'cmdPageStitch',
+  ]
+  const missing = []
+  for (const fn of MUST_DEFINE) {
+    // function 声明 或 const/let 赋值
+    const has = new RegExp(`(async\\s+)?function\\s+${fn}\\s*\\(`).test(src) ||
+                new RegExp(`const\\s+${fn}\\s*=`).test(src)
+    if (!has) missing.push(fn)
+  }
+  ok(missing.length === 0, '★ 关键函数全部有定义', missing.length ? missing.join(', ') : 'clean')
+
+  // 反向：所有 cmdXxx 引用都要有定义
+  const refs = new Set()
+  for (const m of src.matchAll(/['"][a-z]+\\.[a-zA-Z]+['"]\\s*:\\s*(cmd\\w+)/g)) {
+    refs.add(m[1])
+  }
+  const undef = []
+  for (const fn of refs) {
+    const has = new RegExp(`(async\\s+)?function\\s+${fn}\\s*\\(`).test(src)
+    if (!has) undef.push(fn)
+  }
+  ok(undef.length === 0, '★ 所有 cmd* 引用都有定义', undef.length ? undef.join(', ') : `检查了 ${refs.size} 个`)
+}
+
+// ── ④ 关键函数必须真的被调用（不只定义）──
+console.log('\n──── ④ 关键函数调用点 ────')
+{
+  // 这些函数「只写定义不写调用」会导致功能静默失效
+  // （2026-12-02 的 oplogRecord 就是这样，审计一直是空的）
+  const MUST_CALL = {
+    oplogRecord: /oplogRecord\(\{/g,
+    intentBegin: /intentBegin\(/g,
+    intentSettle: /intentSettle\(/g,
+    checkExpectations: /checkExpectations\(tab\.id/g,
+    withIntent: /withIntent\(cmd/g,
+  }
+  for (const [fn, re] of Object.entries(MUST_CALL)) {
+    const n = (src.match(re) || []).length
+    ok(n > 0, `★ ${fn} 有调用点`, `${n} 处`)
+  }
+}
+
 console.log(`\n=== sw-load 结果: pass=${pass} fail=${fail} ===`)
 process.exit(fail ? 1 : 0)

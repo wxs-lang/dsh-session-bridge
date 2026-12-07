@@ -54,15 +54,17 @@ console.log('\n──── ② ref → 元素 Map ────')
 console.log('\n──── ③ 定位优先查 Map ────')
 {
   const count = (BG.match(/function resolveRef\(ref\) \{/g) || []).length
-  ok(count === 5, '有 5 份 resolveRef（1 顶层 + 4 内联）', String(count))
+  // 份数会随新增注入函数增长（executeScript 要求自包含），
+  // 这里只校验「下限」和「每份行为一致」，不锁死数字。
+  ok(count >= 5, '有 ≥5 份 resolveRef（1 顶层 + 各注入函数内联）', String(count))
 
   // 每一份都应该先查 Map
   const mapChecks = (BG.match(/window\.__dshRefMap\.has\(raw\)/g) || []).length
-  ok(mapChecks === 5, '★ 5 份都优先查 Map', `${mapChecks}/5`)
+  ok(mapChecks >= count, `★ 至少 ${count} 处优先查 Map`, `${mapChecks} 处`)
 
   // 都要保留 querySelector 兜底
   const fallbacks = (BG.match(/el = document\.querySelector\(selector\)/g) || []).length
-  ok(fallbacks >= 5, '保留 querySelector 兜底', String(fallbacks))
+  ok(fallbacks >= count, '保留 querySelector 兜底', String(fallbacks))
 }
 
 // ── ④ findAndClick 也穿透 ──

@@ -35,7 +35,8 @@ console.log('\n──── ① manifest 权限 ────')
   const mf = JSON.parse(MF)
   const perms = mf.permissions || []
   ok(perms.includes('downloads'), '★ 有 downloads 权限')
-  ok(perms.includes('downloads.ui'), '★ 有 downloads.ui 权限')
+  // downloads.ui 不是合法 permission（Chrome 会拒绝整个 manifest）
+  ok(!perms.includes('downloads.ui'), '★ 没有非法的 downloads.ui 权限')
   ok(mf.manifest_version === 3, 'MV3')
 }
 

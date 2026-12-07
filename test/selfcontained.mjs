@@ -149,5 +149,56 @@ console.log('\n──── ④ 顶层 resolveRef ────')
   }
 }
 
+// ── ⑤ pageSnapshot 自包含 ──
+console.log('\n──── ⑤ pageSnapshot 自包含 ────')
+{
+  const src = readFileSync(join(ROOT, 'extension', 'background.js'), 'utf8')
+  const i = src.indexOf('function pageSnapshot')
+  if (i < 0) {
+    ok(false, 'pageSnapshot 存在')
+  } else {
+    /* 找函数结束：用大括号配对，不能靠 "\nfunction "。
+     *
+     * 为什么改：pageSnapshot 内部有嵌套的函数声明
+     * （hasFrameworkListener / isClickableElement / accessibleName），
+     * 它们写成顶格缩进，旧逻辑会在此截断 body，
+     * 导致后面的 collectCursorPointer / walkRoot 被误判为「不在函数内」。
+     */
+    let depth = 0
+    let started = false
+    let j = i
+    for (; j < src.length; j += 1) {
+      const c = src[j]
+      if (c === '{') { depth += 1; started = true }
+      else if (c === '}') {
+        depth -= 1
+        if (started && depth === 0) break
+      }
+    }
+    const body = src.slice(i, j + 1)
+    ok(true, 'pageSnapshot 存在')
+
+    // ★ 关键：不能引用外部定义的函数/常量
+    // 定义形式可能是 const / let / function，都要认
+    for (const dep of ['collectCursorPointer', 'CURSOR_POINTER_MAX', 'CURSOR_SCAN_MAX_NODES', 'walkRoot']) {
+      const patterns = [
+        `const ${dep}`,
+        `let ${dep}`,
+        `function ${dep}`,
+        `async function ${dep}`,
+      ]
+      const declaredInside = patterns.some((p) => body.indexOf(p) >= 0)
+      ok(declaredInside, `★ ${dep} 定义在函数内（executeScript 只注入自身源码）`)
+    }
+
+    // 新增依赖也要自包含
+    for (const dep of ['hasFrameworkListener', 'isClickableElement', 'accessibleName']) {
+      const patterns = [`function ${dep}`, `const ${dep}`, `let ${dep}`]
+      const declaredInside = patterns.some((p) => body.indexOf(p) >= 0)
+      ok(declaredInside, `★ ${dep} 定义在 pageSnapshot 内`)
+    }
+  }
+}
+
 console.log(`\n=== selfcontained 结果: pass=${pass} fail=${fail} ===`)
 process.exit(fail ? 1 : 0)
