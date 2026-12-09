@@ -156,6 +156,9 @@ export const ERR = {
   PERMISSION_MISSING: 'permission_missing',
   UNSUPPORTED: 'unsupported',
   EVAL_TIMEOUT: 'eval_timeout',
+  // 跨域 frame 执行
+  FRAME_CONTEXT_FAILED: 'frame_context_failed',
+  FRAME_EVAL_FAILED: 'frame_eval_failed',
   // 连接层
   DISCONNECTED: 'extension_disconnected',
   TIMEOUT: 'timeout',
@@ -234,6 +237,8 @@ export const ERR_HINT = {
   [ERR.DOWNLOADS_FAILED]: 'chrome.downloads 报错，看 message 里的具体原因',
   [ERR.CDP_UNSUPPORTED]: '这个 CDP 方法在当前 target 上不可用（Browser domain 需要 browser target）',
   [ERR.EVAL_TIMEOUT]: '脚本跑太久被中断。拆成小步：每次只做一件事，或分开多次调用',
+  [ERR.FRAME_CONTEXT_FAILED]: '无法为该 frame 建执行上下文。先 browser_frames 确认 frameId 还有效（frame 可能已导航）',
+  [ERR.FRAME_EVAL_FAILED]: '在指定 frame 里执行失败。确认 frameId 有效；frame 内不支持页面 JS 状态，只能操作 DOM',
   [ERR.DISCONNECTED]: 'browser_status 看连接数；点扩展图标唤醒',
   [ERR.TIMEOUT]: '页面可能卡住；先 browser_snapshot 探状态',
   [ERR.NATIVE_HOST_MISSING]: '重跑 install 脚本装 native messaging 宿主',

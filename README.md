@@ -503,6 +503,8 @@ browser_navigate({ url: "...", browser: "qqbrowser" })  // 只动 QQ浏览器
 | `extension_disconnected` | 扩展没连上桥 | `browser_status` 看连接数；点扩展图标唤醒 |
 | `timeout` | 命令超时 | 页面可能卡住；先 `browser_snapshot` 探状态 |
 | `eval_timeout` | 脚本执行超时（默认 25 秒） | 拆成小步：每次只做一件事，或分多次调用 |
+| `frame_context_failed` | 无法为指定 frame 建执行上下文 | 先 `browser_frames` 确认 frameId 还有效（frame 可能已导航） |
+| `frame_eval_failed` | 在指定 frame 内执行失败 | 确认 frameId 有效；frame 内只能操作 DOM，读不到页面 JS 变量 |
 | `page_busy` | 页面负载过高，CDP 无法响应 | 等页面跑完；长活改用 `browser_task_start` 拆步 |
 | `not_actionable` | 元素不可点击（遮挡/动画/禁用） | 传 `strict:false` 强制尝试，或先等元素稳定 |
 | `body_gone` | 响应体已被浏览器丢弃 | 捕获期间尽快取；太晚取不到属正常 |

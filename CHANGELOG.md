@@ -5,6 +5,67 @@
 
 ---
 
+## [2.11.1] — 2026-12-09
+
+修两处实际问题，都来自一次真实的 NAS 运维（给群晖 DSM 加 SSH 公钥那天）。
+
+### 修复
+
+**`browser_find_click` 和 `browser_snapshot` 的元素集不一致**
+
+DSM Container Manager 的菜单是：
+
+```html
+<li class="module-item-option" style="cursor:pointer">
+  <div class="module-item-text">容器</div>
+</li>
+```
+
+没有 `role`、没有 `tabindex`、没有 `onclick`。快照有 cursor:pointer 补扫，能看到它；
+`find_click` 的候选选择器只有 `a/button/[role]/[onclick]/[tabindex]`，报 `not_found`。
+
+结果就是：调用方找不到元素 → 退回坐标 → DSM 页面一重载坐标全变 → 点到「日志中心」。
+
+修法：`pageFindElements` 的候选选择器补齐 `li/td/tr/span/div/label`，并加受控的
+cursor:pointer 补扫（上限 2000 节点 / 80 个）。
+
+**`browser_dialogs` 认不出 Vuetify 通知**
+
+DSM 右上角那个「管理员帐户安全性 / 默认 admin 容易被暴力破解」提示是
+`.v-notification-wrapper`，原来的选择器没有它。已补 `.v-notification`、`.v-snack`、
+`.el-notification`、`.ant-notification`、`.toast` 等。
+
+### 新增
+
+**跨域 iframe 的语义定位**
+
+以前跨域 iframe 内部拿不到 ref，只能 `browser_frames` 看结构 + `browser_click_at`
+按坐标点。现在四个工具支持 `frameId`：
+
+```js
+browser_frames({ tabId })                          // 拿到 iframe 的 frameId
+browser_snapshot({ tabId, frameId })               // 在该 frame 内取 ref
+browser_click({ tabId, frameId, ref })             // 在该 frame 内点
+browser_find_click({ tabId, frameId, text })       // 在该 frame 内找并点
+```
+
+底层新增 `injectInFrame()`：CDP `Page.createIsolatedWorld({frameId})` → contextId
+→ `Runtime.evaluate({contextId})`。隔离世界能读 DOM（语义定位只要元素），
+读不到页面 JS 变量——可接受。同一个 frame 的 contextId 会缓存。
+
+限制：
+- `frameId + x/y` 坐标点击不支持（坐标相对主视口，iframe 内需换算），请改用 ref
+- `browser_eval` 暂不支持 frameId（读 frame 内 JS 状态留待下一轮）
+
+### 数字
+
+- 工具 69 个不变，新增 2 个错误码（`frame_context_failed` / `frame_eval_failed`）
+- 全量测试 876 项 + SW 11 项 + 跨域 E2E 6 项 —— 全过
+- E2E 真跨域：`localhost:41301` 嵌 `localhost:41302`（不同端口 = 不同 origin），
+  验证 frames 列出 → snapshot 取 ref → click 点中 → find_click 直点，全程零坐标
+
+---
+
 ## [2.11.0] — 2026-12-07
 
 三处改动，全部来自一次真实的 NAS 运维：给群晖 DSM 加 SSH 公钥、开 22 端口。

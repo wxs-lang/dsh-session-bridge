@@ -24,7 +24,7 @@ const BRIDGE_PORTS = [39401, 39411, 39421]
  *  改这里并刷新扩展即可；想看 QQ浏览器 就把它加进来。 */
 const ALLOWED_BRANDS = ['Chrome', 'Edge', 'Unknown']
 
-const EXT_VERSION = '2.11.0'
+const EXT_VERSION = '2.11.1'
 const RECONNECT_MS = 2000          // 首次重连间隔
 const RECONNECT_MAX_MS = 30000     // 退避上限
 const RECONNECT_BACKOFF = 2        // 每次失败乘这个系数
@@ -1250,6 +1250,98 @@ function assertInjectable(tab, opts) {
 }
 
 /** 给注入加超时护栏：大页面上的快照可能几十秒，不能拖死调用方。 */
+/**
+ * 在指定 frame（含跨域 iframe）里执行函数。
+ *
+ * 为什么单独写一个，而不是给 inject 加参数：
+ *   · inject 走 executeScript，它的 frameIds 要数字 ID；
+ *     browser_frames 返回的是 CDP 十六进制 frameId，两套不通用。
+ *   · CDP 的 Page.createIsolatedWorld({frameId}) 接受十六进制 frameId，
+ *     返回 executionContextId，正好能在跨域 iframe 里跑代码。
+ *   · 隔离世界能读 DOM（语义定位只要元素），读不到页面 JS 变量——可接受。
+ *
+ * 同一个 frameId + worldName 的 isolated world 会被 Chrome 复用，
+ * 但这里仍缓存一份 contextId，省一次 CDP 往返。
+ */
+const __dshFrameCtxCache = new Map()  // key: `${tabId}:${frameId}` → contextId
+
+async function injectInFrame(tabId, frameId, func, args, opts = {}) {
+  if (!frameId) throw bridgeError('bad_args', 'frameId 必填（从 browser_frames 拿）')
+
+  const fnSrc = String(func)
+  const argJson = (() => {
+    try { return JSON.stringify(args === undefined ? null : args) } catch { return 'null' }
+  })()
+  const EXPR = `(async () => {
+    const __fn = (${fnSrc});
+    const __arg = ${argJson};
+    try {
+      const __r = await __fn(__arg);
+      return { __ok: true, value: __r === undefined ? null : __r, __href: String(location.href) };
+    } catch (e) {
+      return { __ok: false, error: String(e && e.message || e).slice(0, 400), __href: String(location.href) };
+    }
+  })()`
+
+  const key = `${tabId}:${frameId}`
+
+  return await withDebugger(tabId, async (send) => {
+    let contextId = __dshFrameCtxCache.get(key)
+    if (!contextId) {
+      const made = await send('Page.createIsolatedWorld', {
+        frameId,
+        worldName: '__dsh_frame_probe',
+        grantUniversalAccess: false,
+      })
+      contextId = made && made.executionContextId
+      if (!contextId) throw bridgeError('frame_context_failed', '无法为 frame 创建执行上下文')
+      __dshFrameCtxCache.set(key, contextId)
+    }
+
+    let r
+    try {
+      r = await send('Runtime.evaluate', {
+        expression: EXPR,
+        awaitPromise: true,
+        returnByValue: true,
+        contextId,
+        userGesture: true,
+      })
+    } catch (e) {
+      // context 可能随 frame 导航失效 → 清缓存重试一次
+      __dshFrameCtxCache.delete(key)
+      const made = await send('Page.createIsolatedWorld', {
+        frameId, worldName: '__dsh_frame_probe', grantUniversalAccess: false,
+      })
+      contextId = made && made.executionContextId
+      if (!contextId) throw bridgeError('frame_context_failed', '重建 frame 执行上下文失败')
+      __dshFrameCtxCache.set(key, contextId)
+      r = await send('Runtime.evaluate', {
+        expression: EXPR, awaitPromise: true, returnByValue: true, contextId, userGesture: true,
+      })
+    }
+
+    if (r && r.exceptionDetails) {
+      const d = r.exceptionDetails
+      throw bridgeError('frame_eval_failed',
+        String((d.exception && (d.exception.description || d.exception.value)) || d.text || 'frame 执行异常').slice(0, 400))
+    }
+    const val = r && r.result && r.result.value
+    if (!val || typeof val !== 'object') {
+      throw bridgeError('frame_eval_failed', 'frame 返回格式异常')
+    }
+    if (val.__ok !== true) {
+      throw bridgeError('frame_eval_failed', String(val.error || 'unknown').slice(0, 400)
+        + (val.__href ? `（frame ${val.__href}）` : ''))
+    }
+    const out = val.value
+    if (out && typeof out === 'object' && out.__error) {
+      throw bridgeError(String(out.__error), String(out.__message || out.__error))
+    }
+    return out
+  })
+}
+
 function injectWithTimeout(tabId, fn, args, ms, opts) {
   return Promise.race([
     inject(tabId, fn, args, opts || {}),
@@ -2690,13 +2782,21 @@ function pageFindElements(opts) {
     }
 
     // 和快照用同一套候选选择器，保证「能找到的」和「快照能看到的」一致
+    //
+    // 2026-12-09 修：原来这里只有 a/button/[role]/[onclick]/[tabindex]，
+    // 但 DSM Container Manager 的菜单是 <li class="module-item-option"
+    // style="cursor:pointer"><div class="module-item-text">容器</div></li>，
+    // 没有 role/tabindex/onclick —— 快照能看到，find_click 却报 not_found。
+    // 补上 li/td/tr/span/div，再对 cursor:pointer 做受控补扫。
     const SEL = [
       'a[href]', 'button', 'input', 'select', 'textarea', 'summary',
       '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]',
       '[role="tab"]', '[role="menuitem"]', '[role="option"]', '[role="combobox"]',
       '[role="switch"]', '[role="searchbox"]', '[role="textbox"]',
       '[onclick]', '[contenteditable=""]', '[contenteditable="true"]',
-      '[tabindex]:not([tabindex="-1"])'
+      '[tabindex]:not([tabindex="-1"])',
+      'li', 'td', 'th', 'tr', 'summary',
+      'span', 'div', 'label',
     ].join(',')
 
     const roleOf = (el) => {
@@ -2793,6 +2893,23 @@ function pageFindElements(opts) {
       let list = []
       try { list = Array.from(r.querySelectorAll(SEL)) } catch { list = [] }
 
+      /* cursor:pointer 补扫：Vue/ExtJS 合成事件元素既无 role 也无 onclick。
+       * 受控：最多扫 2000 节点、最多收 80 个，避免超大页面拖死。 */
+      try {
+        const seen = new Set(list)
+        let scanned = 0
+        let added = 0
+        for (const el of r.querySelectorAll('*')) {
+          if (scanned++ > 2000 || added > 80) break
+          if (seen.has(el)) continue
+          let cs = null
+          try { cs = window.getComputedStyle(el) } catch { /* ignore */ }
+          if (!cs || cs.cursor !== 'pointer') continue
+          list.push(el)
+          seen.add(el)
+          added += 1
+        }
+      } catch { /* ignore */ }
 
       for (const el of list) {
         const role = roleOf(el)
@@ -7108,12 +7225,21 @@ async function cmdTabSnapshot(params) {
    *
    * MAIN world 与页面共享堆，能直接读到这些属性。
    */
-  const r = await inject(tab.id, pageSnapshot, {
+  const snapArgs = {
     maxElements: params.maxElements || 120,
     selector: params.selector || null,
     text: params.text === true,
     trace: params.trace === true,
-  }, { world: 'MAIN' })
+  }
+  /* ── frameId：在指定 frame（含跨域 iframe）里拍快照 ──
+   *
+   * 不传就走原来的 inject（主文档）。传了就走 injectInFrame，
+   * 通过 CDP isolated world 进入那个 frame 的 DOM。
+   * frameId 从 browser_frames 拿。
+   */
+  const r = params.frameId
+    ? await injectInFrame(tab.id, params.frameId, pageSnapshot, snapArgs)
+    : await inject(tab.id, pageSnapshot, snapArgs, { world: 'MAIN' })
   // ── 视口覆盖情况 ──
   // 快照只取当前视口附近。长页面/虚拟滚动列表里靠后的元素取不到，
   // 调用方需要知道"还有多少没看到"，否则会以为页面就这么多东西。
@@ -7126,6 +7252,7 @@ async function cmdTabSnapshot(params) {
   return {
     ok: true,
     tabId: tab.id,
+    frameId: params.frameId || null,
     title: r.title,
     url: r.url,
     scroll,
@@ -7247,14 +7374,17 @@ async function cmdFindAndClick(params) {
   if (denied) return denied
   assertInjectable(tab, { allowCdp: true })
 
-  const found = await inject(tab.id, pageFindElements, {
+  const findArgs = {
     text: params.text,
     role: params.role || null,
     selector: params.selector || null,
     exact: params.exact === true,
     limit: Math.min(20, Number(params.limit) || 5),
     threshold: Number(params.threshold) || 50,
-  })
+  }
+  const found = params.frameId
+    ? await injectInFrame(tab.id, params.frameId, pageFindElements, findArgs)
+    : await inject(tab.id, pageFindElements, findArgs)
 
   if (found && found.__error) {
     throw bridgeError(found.__error, found.__message)
@@ -7291,7 +7421,9 @@ async function cmdFindAndClick(params) {
 
   // ── 唯一高置信 → 点 ──
   const pick = found.candidates[0]
-  const clickRes = await inject(tab.id, pageClick, { ref: pick.ref, mode: 'dom' }, { world: 'MAIN' })
+  const clickRes = params.frameId
+    ? await injectInFrame(tab.id, params.frameId, pageClick, { ref: pick.ref, mode: 'dom' })
+    : await inject(tab.id, pageClick, { ref: pick.ref, mode: 'dom' }, { world: 'MAIN' })
 
   if (clickRes && clickRes.__error) {
     throw bridgeError(clickRes.__error, clickRes.__message)
@@ -7301,10 +7433,13 @@ async function cmdFindAndClick(params) {
   let stable = null
   if (params.waitStable !== false) {
     try {
-      stable = await inject(tab.id, pageWaitStable, {
+      const waitArgs = {
         timeoutMs: Number(params.stableTimeoutMs) || 6000,
         quietMs: Number(params.quietMs) || 250,
-      })
+      }
+      stable = params.frameId
+        ? await injectInFrame(tab.id, params.frameId, pageWaitStable, waitArgs)
+        : await inject(tab.id, pageWaitStable, waitArgs)
     } catch { /* 等稳定失败不影响点击结果 */ }
   }
 
@@ -7747,6 +7882,9 @@ function pageDialogs(opts) {
     '.ant-modal', '.ant-modal-wrap',    // Ant Design
     '.arco-modal',                      // Arco
     '.v-modal', '.v-dialog', '.v-overlay', // Vuetify
+    '.v-notification-wrapper', '.v-notification', '.v-snack', // Vuetify 通知/提示（DSM 顶部 admin 安全告警就是这类）
+    '.el-notification', '.ant-notification', // Element / Ant 通知
+    '.toast', '.toast-wrapper',
     '.modal', '.dialog', '.popup', '.overlay',
     '.mask', '.scrim', '.backdrop',
     '[class*="modal"]:not([class*="modal-body"])',
@@ -8337,7 +8475,7 @@ async function cmdTabClick(params) {
   // executeScript 的 Promise 可能永远不 resolve（实测 Google 搜索结果卡 20s）。
   // 所以这里 fire-and-forget：只把"去点"这件事丢进页面，立刻返回，
   // 然后用 chrome.tabs 的 URL 变化来判断结果。永不挂死。
-  const fire = inject(tab.id, pageClick, {
+  const clickArgs = {
     ref: params.ref || null,
     x: params.x,
     y: params.y,
@@ -8345,7 +8483,21 @@ async function cmdTabClick(params) {
     // 预期目标：pageClick 用它做遮挡对照
     __expectSelector: params.__expectSelector || params.selector || null,
     __expectText: params.__expectText || params.text || null,
-  }, { world: 'MAIN' })
+  }
+  /* ── frameId：在指定 frame（含跨域 iframe）里点 ──
+   *
+   * ref 点击走 DOM el.click()，在 frame 内能正常工作。
+   * x/y 坐标点击需要相对主视口换算，iframe 里暂不支持——
+   * 用 frameId 时请传 ref（从该 frame 的 snapshot 拿）。
+   */
+  if (params.frameId && (params.x != null || params.y != null)) {
+    throw bridgeError('bad_args',
+      'frameId + x/y 坐标点击暂不支持（坐标是相对主视口的，iframe 内需换算）。'
+      + '请改用 ref：先 browser_snapshot({frameId}) 拿 ref，再 browser_click({frameId, ref})。')
+  }
+  const fire = params.frameId
+    ? injectInFrame(tab.id, params.frameId, pageClick, clickArgs)
+    : inject(tab.id, pageClick, clickArgs, { world: 'MAIN' })
 
   let clickMeta = null
   let clickErr = null

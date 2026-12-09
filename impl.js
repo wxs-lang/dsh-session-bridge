@@ -1236,7 +1236,8 @@ const TOOL_SPECS = [
   },
   {
     name: 'browser_snapshot',
-    description: `取某个标签页的**可交互元素快照**：每个元素拿到一个短 ref（如 e12）以及 role / name / value / bounds，可在 browser_click / browser_type 里直接用 ref 指定目标，不用算坐标。传 text=true 只取页面可视文本（省 token，适合"读内容"）。${WHEN}`,
+    description: `取某个标签页的**可交互元素快照**：每个元素拿到一个短 ref（如 e12）以及 role / name / value / bounds，可在 browser_click / browser_type 里直接用 ref 指定目标，不用算坐标。传 text=true 只取页面可视文本（省 token，适合"读内容"）。
+跨域 iframe：先 browser_frames 拿 frameId，传进来即可在该 frame 内取 ref（不用坐标）。${WHEN}`,
     parameters: {
       type: 'object',
       properties: {
@@ -1244,6 +1245,7 @@ const TOOL_SPECS = [
         text: { type: 'boolean', description: 'true 时主要返回页面可视文本（仍附带元素清单的前若干条）' },
         maxElements: { type: 'number', description: '元素上限，默认 120，最大 400' },
         selector: { type: 'string', description: '只看某个容器内的元素，CSS 选择器，如 "#login-form"' },
+        frameId: { type: 'string', description: '在指定 frame 里拍快照（含跨域 iframe）。frameId 来自 browser_frames；不传则为主文档' },
       },
       required: ['tabId'],
       additionalProperties: false,
@@ -1254,6 +1256,7 @@ const TOOL_SPECS = [
         text: args.text === true,
         maxElements: clampInt(args.maxElements, 120, 1, 400),
         selector: args.selector,
+        frameId: args.frameId,
       }, { timeoutMs: 45000 })
       if (r && r.ok) {
         // 记下这次快照对应哪个页面 —— 后续用 ref 操作前要校验
@@ -1751,6 +1754,7 @@ Vue 重渲染会冲掉样式，所以幂等可重试。${WHEN}`,
         tabId: { type: 'number', description: '标签页 id' },
         x: { type: 'number', description: '视口坐标 X（CSS px）' },
         y: { type: 'number', description: '视口坐标 Y（CSS px）' },
+        frameId: { type: 'string', description: '在指定 frame（含跨域 iframe）里点击。frameId 来自 browser_frames；需配合 ref，不支持 x/y' },
         backendNodeId: { type: 'number', description: '可选：判断该点是否属于这个节点' },
         agentWindow: { type: 'boolean', description: '只在任务窗口里找' },
       },
@@ -1780,7 +1784,9 @@ Vue 重渲染会冲掉样式，所以幂等可重试。${WHEN}`,
 
 **推荐顺序**：selector > text > ref > 坐标。坐标只在三者都不行时才用。
 
-多个元素匹配时**不猜**，返回候选列表让调用方选。${WHEN}`,
+多个元素匹配时**不猜**，返回候选列表让调用方选。
+
+跨域 iframe：传 frameId（来自 browser_frames）+ ref（来自带 frameId 的 snapshot），即可在 iframe 内点击；frameId + x/y 坐标暂不支持。${WHEN}`,
     parameters: {
       type: 'object',
       properties: {
@@ -1823,7 +1829,9 @@ Vue 重渲染会冲掉样式，所以幂等可重试。${WHEN}`,
       }
 
       // 用 ref 就要确认快照还新鲜 —— 否则可能在已导航的页面上点错位置
-      if (args.ref && !args.selector && !args.text) {
+      // frameId 场景：快照是在 iframe 里拍的，URL 与主文档不同，
+      // 主文档级别的新鲜度检查会误判 stale，跳过（ref 本身带 epoch，frame 内会校验）
+      if (args.ref && !args.selector && !args.text && !args.frameId) {
         const stale = checkSnapshotFresh(args.tabId, bridge) || await verifySnapshotUrl(args.tabId, bridge)
         if (stale) return stale
       }
@@ -1832,6 +1840,7 @@ Vue 重渲染会冲掉样式，所以幂等可重试。${WHEN}`,
         tabId: args.tabId,
         mode: args.mode || 'dom',
         ref: args.ref,
+        frameId: args.frameId,
         selector: args.selector,
         text: args.text,
         near: args.near,
@@ -1868,7 +1877,8 @@ Vue 重渲染会冲掉样式，所以幂等可重试。${WHEN}`,
     让模型选一个。电商后台一屏能有五个「删除」，点错就是数据事故。
   · 零匹配 → 返回 not_found，提示换措辞
 
-点击成功后默认就地等页面稳定（消化掉原本要多一轮的等待）。${WHEN}`,
+点击成功后默认就地等页面稳定（消化掉原本要多一轮的等待）。
+跨域 iframe：传 frameId（来自 browser_frames），整个查找+点击都在该 frame 内完成。${WHEN}`,
     parameters: {
       type: 'object',
       properties: {
@@ -1885,6 +1895,7 @@ Vue 重渲染会冲掉样式，所以幂等可重试。${WHEN}`,
         waitStable: { type: 'boolean', description: '点击后是否等页面稳定，默认 true' },
         stableTimeoutMs: { type: 'number', description: '等稳定的超时，默认 6000ms' },
         quietMs: { type: 'number', description: '判定稳定的静默时长，默认 250ms' },
+        frameId: { type: 'string', description: '在指定 frame（含跨域 iframe）里找并点击。frameId 来自 browser_frames' },
       },
       required: ['tabId', 'text'],
       additionalProperties: false,
@@ -1901,6 +1912,7 @@ Vue 重渲染会冲掉样式，所以幂等可重试。${WHEN}`,
         waitStable: args.waitStable !== false,
         stableTimeoutMs: clampInt(args.stableTimeoutMs, 6000, 500, 30000),
         quietMs: clampInt(args.quietMs, 250, 50, 2000),
+        frameId: args.frameId,
       }, { timeoutMs: 45000 })
       if (r && r.ok) rememberSnapshot(r.tabId, null)
       return r
