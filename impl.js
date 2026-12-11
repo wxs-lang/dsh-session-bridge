@@ -906,10 +906,22 @@ class Bridge {
     let sock = null
     // 被标记跳过的连接（上一轮刚断的那个）不再选
     const tid = params && (params.tabId !== undefined ? params.tabId : (Array.isArray(params.tabIds) ? params.tabIds[0] : undefined))
-    if (tid !== undefined && tid !== null && !brand && connId === undefined) {
+    /* tabId 归属 > brand：一个 tabId 唯一属于一个连接，是最精确的路由。
+     * 2026-12-11 修：原来这里带 !brand 条件，导致 browser:'qqbrowser' 一传，
+     * 明明给了 tabId 却跳过归属路由，硬走 brand → 该 brand 的连接恰好不支持
+     * tab.navigate（旧命令集），relay 又被 real 过滤 → 报「无可用目标」。
+     * 现在：只要 tabId 归属的连接支持该命令，就走它；brand/connId 显式指定时才优先。
+     */
+    if (tid !== undefined && tid !== null && connId === undefined) {
       const owner = this.tabOwner.get(Number(tid))
       if (owner && owner !== skipSock && owner.readyState === 1 && owner.dshHelloAt) {
-        if (!owner.dshCaps || owner.dshCaps.size === 0 || owner.dshCaps.has(cmd)) sock = owner
+        const supports = !owner.dshCaps || owner.dshCaps.size === 0 || owner.dshCaps.has(cmd)
+        // 显式 brand 时：仅当 owner 的品牌匹配才用；owner 不支持该命令则交给 socketFor 兜底
+        if (supports) {
+          const brandOk = !brand || String(owner.dshBrand || '').toLowerCase()
+            === String(brand).toLowerCase().replace(/^qq$/, 'qqbrowser')
+          if (brandOk) sock = owner
+        }
       }
     }
     if (!sock) sock = this.socketFor(cmd, brand, connId, skipSock)

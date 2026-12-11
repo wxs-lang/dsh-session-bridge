@@ -5,6 +5,39 @@
 
 ---
 
+## [2.11.2] — 2026-12-11
+
+### 修复
+
+**`browser_navigate` 同时传 `browser` 和 `tabId` 时路由失败**
+
+调用：
+
+```js
+browser_navigate({ browser: 'qqbrowser', url: 'https://...', newTab: true })
+```
+
+报 `extension_disconnected`：命令有连接支持，但 `brand=qqbrowser` 下没有可用目标。
+
+根因：`_send()` 里 tabId 归属路由带 `!brand` 条件——只要传了 `browser/brand`，
+就算明确给了 tabId 也跳过归属路由，硬走 brand 匹配。而 QQBrowser 直连的
+capabilities 恰好不含 `tab.navigate`（旧命令集），NativeHost relay 虽支持但被
+`real` 过滤排除 → 找不到目标。
+
+tabId 归属是比 brand 更精确的路由（一个 tabId 唯一属于一个连接）。修法：
+把 tabId 归属提到 brand 之前——只要归属连接支持该命令就走它，brand 只作兜底
+（显式 brand 时要求归属连接品牌匹配）。
+
+复现验证：同样的 `browser:'qqbrowser'` + tabId 导航，修复前报 disconnected，
+修复后正常打开页面。
+
+### 数字
+
+- 全量测试 876 项全过
+- 版本 2.11.2
+
+---
+
 ## [2.11.1] — 2026-12-09
 
 修两处实际问题，都来自一次真实的 NAS 运维（给群晖 DSM 加 SSH 公钥那天）。
