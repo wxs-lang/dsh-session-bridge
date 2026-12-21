@@ -5,6 +5,37 @@
 
 ---
 
+## [2.11.3] — 2026-12-21
+
+两处稳定性修复，都来自真实使用中的坑。
+
+### 修复
+
+**快照 text 被 JS 源码淹没**
+
+抖店商品页有大段内联 webpack bundle（27 万字符），`bodyEl.textContent` 把 `<script>`
+源码全算进去，text 字段前几千字符全是 JS，正文被挤没。外部扩展注入的 script 同样污染。
+
+修法：取文本前 `cloneNode(true)` 复制 body（不动真实 DOM），删掉
+`script/style/noscript/template/svg/canvas/iframe/object/embed` 再取文本。
+clone 是纯内存操作，不触发真实页面重排。
+
+实测：修复前 text 开头 `window.gfdatav1={...}`、27 万字符；修复后开头
+`反馈 返回首页 巨量千川...`、2586 字符纯正文。
+
+**SW 冷启动后 sticky 丢失**
+
+MV3 Service Worker 闲置被回收，内存里的 `stickyTabId` 清零，多标签路由退回启发式漂移。
+修法：sticky 写入 `chrome.storage.session`（跨 SW 生命周期保留），启动时恢复。
+storage 不可用时静默降级到纯内存。
+
+### 数字
+
+- 全量测试 876 项 + SW 11 项——全过
+- 符号 diff：无缺失
+
+---
+
 ## [2.11.2] — 2026-12-11
 
 ### 修复

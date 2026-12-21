@@ -33,8 +33,8 @@ function ok(cond, name, detail) {
 console.log('\n──── ① sticky 机制 ────')
 {
   ok(BG.includes('let stickyTabId = null'), '★ 有 sticky 记录')
-  ok(BG.includes('stickyTabId = tab.id'), '★ 精确匹配时更新 sticky')
-  ok(/stickyTabId = (only\.id|active\.id)/.test(BG), '自动选择时也更新')
+  ok(BG.includes('persistSticky(tab.id)') || BG.includes('stickyTabId = tab.id'), '★ 精确匹配时更新 sticky')
+  ok(/persistSticky\((only\.id|active\.id)\)/.test(BG) || /stickyTabId = (only\.id|active\.id)/.test(BG), '自动选择时也更新')
 
   const i = BG.indexOf('async function resolveTab')
   const j = BG.indexOf('function assertInjectable')

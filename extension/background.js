@@ -24,7 +24,7 @@ const BRIDGE_PORTS = [39401, 39411, 39421]
  *  改这里并刷新扩展即可；想看 QQ浏览器 就把它加进来。 */
 const ALLOWED_BRANDS = ['Chrome', 'Edge', 'Unknown']
 
-const EXT_VERSION = '2.11.2'
+const EXT_VERSION = '2.11.3'
 const RECONNECT_MS = 2000          // 首次重连间隔
 const RECONNECT_MAX_MS = 30000     // 退避上限
 const RECONNECT_BACKOFF = 2        // 每次失败乘这个系数
@@ -1073,6 +1073,34 @@ const DBG_KEEPALIVE_ALARM = 'dsh-dbg-keepalive'
 
 let stickyTabId = null   // 上一次成功操作的 tabId
 
+/* ── SW 内存态持久化（2026-12-11 提升）──
+ *
+ * MV3 Service Worker 闲置会被回收，内存里的 stickyTabId 全丢。
+ * 后果：SW 冷启动后多标签路由重新漂移。
+ * chrome.storage.session 跨 SW 生命周期保留，正适合这类"会话内状态"。
+ *
+ * 写入异步不阻塞；读取在启动时 restore 一次。storage 不可用时静默降级到纯内存。
+ */
+const SESSION_KEY_STICKY = 'dsh_sticky_tab'
+
+function persistSticky(tabId) {
+  stickyTabId = tabId
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session) {
+      chrome.storage.session.set({ [SESSION_KEY_STICKY]: tabId }).catch(() => {})
+    }
+  } catch { /* 降级：纯内存 */ }
+}
+
+async function restoreSessionState() {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.session) return
+    const data = await chrome.storage.session.get([SESSION_KEY_STICKY])
+    if (typeof data[SESSION_KEY_STICKY] === 'number') stickyTabId = data[SESSION_KEY_STICKY]
+  } catch { /* 降级：纯内存 */ }
+}
+
+
 /** 这些页面不能注入，不参与自动选择。 */
 function isUsableTab(tab) {
   const url = tab.url || tab.pendingUrl || ''
@@ -1114,7 +1142,7 @@ async function resolveTab(tabId, preferActive = true, opts) {
     // 优先当前活动的那个
     const active = candidates.find((x) => x.active)
     const pick = active || candidates[candidates.length - 1]
-    stickyTabId = pick.id
+    persistSticky(pick.id)
     return pick.discarded ? await wakeIfDiscarded(pick) : pick
   }
 
@@ -1124,7 +1152,7 @@ async function resolveTab(tabId, preferActive = true, opts) {
     try { tab = await chrome.tabs.get(tabId) } catch { tab = null }
     if (!tab) throw bridgeError('tab_not_found', `标签页 ${tabId} 不存在（可能已关闭）`)
     if (tab.discarded) tab = await wakeIfDiscarded(tab)
-    stickyTabId = tab.id
+    persistSticky(tab.id)
     return tab
   }
 
@@ -1136,7 +1164,7 @@ async function resolveTab(tabId, preferActive = true, opts) {
       if (tab.discarded) tab = await wakeIfDiscarded(tab)
       return tab
     }
-    stickyTabId = null
+    persistSticky(null)
   }
 
   // ③ 活动标签是唯一可注入的候选 → 用它
@@ -1153,7 +1181,7 @@ async function resolveTab(tabId, preferActive = true, opts) {
 
   if (usable.length === 1) {
     const only = usable[0]
-    stickyTabId = only.id
+    persistSticky(only.id)
     return only.discarded ? await wakeIfDiscarded(only) : only
   }
 
@@ -1161,7 +1189,7 @@ async function resolveTab(tabId, preferActive = true, opts) {
     // 有活动标签但还有别的候选 —— 这是最容易出错的地方。
     // 只有当调用方明确 preferActive（默认 true）且活动标签明确时才用，
     // 但同时要在返回值上标注「这是自动选的」，便于上层发现。
-    stickyTabId = active.id
+    persistSticky(active.id)
     return active.discarded ? await wakeIfDiscarded(active) : active
   }
 
@@ -4223,13 +4251,37 @@ const elements = nodes.map((nodeInfo, i) => {
     try {
       const bodyEl = document.body || document.documentElement
       if (bodyEl) {
+        /* ── 排除 script/style 等非可见节点（2026-12-21）──
+         *
+         * 实测：抖店商品页有大段内联 webpack bundle（27 万字符），
+         * bodyEl.textContent 把 <script> 源码全算进去，text 字段前几千字符
+         * 全是 JS，正文被挤没。外部扩展注入的 script 同样污染。
+         *
+         * 解法：cloneNode 复制一份（不动真实 DOM），删掉不可见节点再取文本。
+         * clone 是纯内存操作，不触发真实页面重排，性能可控。
+         */
+        const SKIP = 'script,style,noscript,template,svg,canvas,iframe,object,embed'
+        let textEl = bodyEl
+        let cloned = false
+        try {
+          const cp = bodyEl.cloneNode(true)
+          if (cp && typeof cp.querySelectorAll === 'function') {
+            for (const n of cp.querySelectorAll(SKIP)) {
+              try { n.remove() } catch { /* ignore */ }
+            }
+            textEl = cp
+            cloned = true
+          }
+        } catch { /* clone 失败就退回原 body */ }
+
         // innerText 会强制布局，大页面很慢。textContent 快但没换行。
         // 折中：先试 textContent（零布局成本），只在内容不超限时才用 innerText。
-        const quick = String(bodyEl.textContent || '')
+        // 注意：clone 出来的节点不在渲染树里，innerText 拿不到，只能用 textContent。
+        const quick = String(textEl.textContent || '')
         // 阈值从 40 万降到 8 万：innerText 要跑完整布局，
         // 10 万字符的页面就能烧掉好几秒。宁可文本粗一点也不能卡死。
-        if (quick.length > 80000) {
-          // 超大页面：直接用 textContent 截断，不碰 innerText
+        if (cloned || quick.length > 80000) {
+          // clone 后只能用 textContent；超大页面同样不碰 innerText
           text = quick.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
         } else {
           text = String(bodyEl.innerText || quick).replace(/\n{3,}/g, '\n\n').trim()
@@ -14959,6 +15011,10 @@ try {
   }
 } catch { /* 老版本没有 sidePanel，退回 connectAll */ }
 chrome.action.onClicked.addListener(() => { connectAll() })
+
+// SW 每次被拉起（含事件唤醒，不只 onStartup）都先恢复会话态。
+// 异步不阻塞 connectAll；resolveTab 在后续命令到达时才用 stickyTabId。
+restoreSessionState().catch(() => {})
 
 connectAll()
 
